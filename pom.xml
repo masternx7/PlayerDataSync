@@ -19,26 +19,9 @@
         <maven.compiler.target>${project.java.version}</maven.compiler.target>
     </properties>
 
-    <dependencyManagement>
-        <dependencies>
-            <!-- BungeeCord Chat API override for Spigot 1.8.8 compatibility -->
-            <dependency>
-                <groupId>net.md-5</groupId>
-                <artifactId>bungeecord-chat</artifactId>
-                <version>1.16-R0.4</version>
-            </dependency>
-        </dependencies>
-    </dependencyManagement>
-
     <modules>
         <module>api</module>
         <module>core</module>
-        <module>v1_8_R3</module>
-        <module>v1_12_R1</module>
-        <module>v1_14_R1</module>
-        <module>v1_16_R3</module>
-        <module>v1_17_R1</module>
-        <module>v1_19_R1</module>
         <module>v1_21_R1</module>
     </modules>
 

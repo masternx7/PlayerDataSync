@@ -46,31 +46,44 @@ public class PlayerDataListener implements Listener {
             return;
         }
         Player player = event.getPlayer();
-        if (plugin.getConfigManager() != null && plugin.getConfigManager().shouldShowSyncMessages() 
+
+        // Mark loading immediately (before the async task) so that autosave and other
+        // background saves do not write a default/spawn-state snapshot to the DB while
+        // we are still fetching the real data.  This prevents the join race condition
+        // where autosave captures an empty inventory, writes it to the DB, and the
+        // subsequent loadPlayer query then reads back that empty (wrong) record.
+        plugin.setPlayerLoading(player.getUniqueId(), true);
+
+        if (plugin.getConfigManager() != null && plugin.getConfigManager().shouldShowSyncMessages()
             && player.hasPermission("playerdatasync.message.show.loading")) {
             player.sendMessage(messageManager.get("prefix") + " " + messageManager.get("loading"));
         }
 
-        // Load data almost immediately after join to minimize empty inventories during server switches
         SchedulerUtils.runTaskLaterAsync(plugin, () -> {
             try {
                 long start = System.currentTimeMillis();
                 dbManager.loadPlayer(player);
                 plugin.getProfileManager().record("PlayerJoin-Load", System.currentTimeMillis() - start);
-                
-                if (player.isOnline() && plugin.getConfigManager() != null 
-                    && plugin.getConfigManager().shouldShowSyncMessages() 
+
+                if (player.isOnline() && plugin.getConfigManager() != null
+                    && plugin.getConfigManager().shouldShowSyncMessages()
                     && player.hasPermission("playerdatasync.message.show.loaded")) {
                     SchedulerUtils.runTask(plugin, player, () ->
                         player.sendMessage(messageManager.get("prefix") + " " + messageManager.get("loaded")));
                 }
             } catch (Exception e) {
                 plugin.getLogger().severe("Error loading data for " + player.getName() + ": " + e.getMessage());
-                if (player.isOnline() && plugin.getConfigManager() != null 
+                if (player.isOnline() && plugin.getConfigManager() != null
                     && plugin.getConfigManager().shouldShowSyncMessages()) {
                     SchedulerUtils.runTask(plugin, player, () ->
                         player.sendMessage(messageManager.get("prefix") + " " + messageManager.get("load_failed")));
                 }
+            } finally {
+                // Keep the guard up long enough for all runTask / runTaskLater callbacks
+                // inside loadPlayer to finish applying data on the main thread.
+                // Economy retry can take up to 25 ticks; add a 15-tick buffer → 40 ticks.
+                SchedulerUtils.runTaskLater(plugin, player, () ->
+                    plugin.setPlayerLoading(player.getUniqueId(), false), 40L);
             }
         }, 1L);
 
@@ -84,23 +97,49 @@ public class PlayerDataListener implements Listener {
         if (plugin.isMaintenanceMode()) return;
         Player player = event.getPlayer();
         lastXpSaveTime.remove(player.getUniqueId());
-        
+
+        // Capture and clear the loading flag atomically before any decision.
+        boolean wasLoading = plugin.isPlayerLoading(player.getUniqueId());
+        plugin.setPlayerLoading(player.getUniqueId(), false);
+
+        // If the player quit (or was kicked) before their data finished loading,
+        // the DB still holds the correct data from their last session.
+        // Saving the current (default/empty) inventory would corrupt that record.
+        if (wasLoading) {
+            plugin.logDebug("Quit save skipped for " + player.getName()
+                + " — disconnected during load phase; DB record left untouched.");
+            if (plugin.getNmsHandler() != null) {
+                plugin.getNmsHandler().handlePlayerQuitAdvancements(player);
+            }
+            return;
+        }
+
+        // If a /server switch was just initiated, the pre-switch save already wrote
+        // the correct data and the inventory was cleared on purpose (anti-dupe).
+        // Saving the cleared state would overwrite the correct record.
+        if (plugin.isPlayerSwitchingServer(player.getUniqueId())) {
+            plugin.setPlayerSwitchingServer(player.getUniqueId(), false);
+            plugin.logDebug("Quit save skipped for " + player.getName()
+                + " — server switch in progress; DB record left untouched.");
+            if (plugin.getNmsHandler() != null) {
+                plugin.getNmsHandler().handlePlayerQuitAdvancements(player);
+            }
+            return;
+        }
+
         // Save data synchronously so the database is updated before the player
         // joins another server. Using an async task here can lead to race
-        // conditions when switching servers quickly via BungeeCord or similar
-        // proxies, causing recent changes not to be stored in time.
+        // conditions when switching servers quickly via BungeeCord.
         try {
             long startTime = System.currentTimeMillis();
             boolean saved = dbManager.savePlayer(player);
             long endTime = System.currentTimeMillis();
             plugin.getProfileManager().record("PlayerQuit-Save", endTime - startTime);
 
-            // Log slow saves for performance monitoring
-            if (saved && endTime - startTime > 1000) { // More than 1 second
-                plugin.getLogger().warning("Slow save detected for " + player.getName() +
-                    ": " + (endTime - startTime) + "ms");
+            if (saved && endTime - startTime > 1000) {
+                plugin.getLogger().warning("Slow save detected for " + player.getName()
+                    + ": " + (endTime - startTime) + "ms");
             }
-
         } catch (Exception e) {
             plugin.getLogger().severe("Failed to save data for " + player.getName() + ": " + e.getMessage());
             plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
@@ -114,16 +153,19 @@ public class PlayerDataListener implements Listener {
     @EventHandler
     public void onPlayerChangedWorld(PlayerChangedWorldEvent event) {
         if (!plugin.getConfig().getBoolean("autosave.on_world_change", true)) return;
-        
+
         Player player = event.getPlayer();
-        
-        // Save player data asynchronously when changing worlds
+        if (plugin.isPlayerLoading(player.getUniqueId())) {
+            plugin.logDebug("World-change save skipped for " + player.getName() + " — still loading data");
+            return;
+        }
+
         SchedulerUtils.runTaskAsync(plugin, () -> {
             try {
                 dbManager.savePlayer(player);
             } catch (Exception e) {
-                plugin.getLogger().warning("Failed to save data for " + player.getName() + 
-                    " on world change: " + e.getMessage());
+                plugin.getLogger().warning("Failed to save data for " + player.getName()
+                    + " on world change: " + e.getMessage());
             }
         });
     }
@@ -154,20 +196,19 @@ public class PlayerDataListener implements Listener {
     @EventHandler
     public void onPlayerDeath(PlayerDeathEvent event) {
         if (!plugin.getConfig().getBoolean("autosave.on_death", true)) return;
-        
+
         Player player = event.getEntity();
-        
-        // Fix for Issue #41: Potion Effect on Death
-        // Save player data BEFORE death effects are cleared
-        // This ensures potion effects are saved, but they won't be restored on respawn
-        // because Minecraft clears them on death
+        if (plugin.isPlayerLoading(player.getUniqueId())) {
+            plugin.logDebug("Death save skipped for " + player.getName() + " — still loading data");
+            return;
+        }
+
         SchedulerUtils.runTaskAsync(plugin, () -> {
             try {
-                // Capture data before death clears effects
                 dbManager.savePlayer(player);
             } catch (Exception e) {
-                plugin.getLogger().warning("Failed to save data for " + player.getName() + 
-                    " on death: " + e.getMessage());
+                plugin.getLogger().warning("Failed to save data for " + player.getName()
+                    + " on death: " + e.getMessage());
             }
         });
         
@@ -184,21 +225,25 @@ public class PlayerDataListener implements Listener {
     
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onPlayerKick(PlayerKickEvent event) {
-        // Save data when player is kicked (might be server switch)
         if (!plugin.getConfig().getBoolean("autosave.on_kick", true)) return;
-        
+
         Player player = event.getPlayer();
-        
+
+        // Kicked during loading → data not yet applied, DB record is still correct.
+        // onPlayerQuit will also fire after this event and contains the same guard.
+        if (plugin.isPlayerLoading(player.getUniqueId())) {
+            plugin.logDebug("Kick save skipped for " + player.getName() + " — still loading data");
+            return;
+        }
+
         plugin.logDebug("Player " + player.getName() + " was kicked, saving data");
-        
+
         try {
             long startTime = System.currentTimeMillis();
             dbManager.savePlayer(player);
             long endTime = System.currentTimeMillis();
-            
-            plugin.logDebug("Saved data for kicked player " + player.getName() + 
-                " in " + (endTime - startTime) + "ms");
-            
+            plugin.logDebug("Saved data for kicked player " + player.getName()
+                + " in " + (endTime - startTime) + "ms");
         } catch (Exception e) {
             plugin.getLogger().severe("Failed to save data for kicked player " + player.getName() + ": " + e.getMessage());
         }
@@ -206,28 +251,26 @@ public class PlayerDataListener implements Listener {
     
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onPlayerTeleport(PlayerTeleportEvent event) {
-        // Check if this is a server-to-server teleport (BungeeCord)
         if (!plugin.getConfig().getBoolean("autosave.on_server_switch", true)) return;
-        
-        if (event.getCause() == PlayerTeleportEvent.TeleportCause.PLUGIN) {
-            Player player = event.getPlayer();
-            
-                // Check if the teleport is to a different server (BungeeCord behavior)
-                if (event.getTo() != null && event.getTo().getWorld() != null) {
-                    plugin.logDebug("Player " + player.getName() + " teleported via plugin, saving data");
-                
-                // Save data before teleport
-                try {
-                    long startTime = System.currentTimeMillis();
-                    dbManager.savePlayer(player);
-                    long endTime = System.currentTimeMillis();
-                    
-                    plugin.logDebug("Saved data for teleporting player " + player.getName() + 
-                        " in " + (endTime - startTime) + "ms");
-                    
-                } catch (Exception e) {
-                    plugin.getLogger().severe("Failed to save data for teleporting player " + player.getName() + ": " + e.getMessage());
-                }
+
+        if (event.getCause() != PlayerTeleportEvent.TeleportCause.PLUGIN) return;
+
+        Player player = event.getPlayer();
+
+        if (plugin.isPlayerLoading(player.getUniqueId())) {
+            plugin.logDebug("Teleport save skipped for " + player.getName() + " — still loading data");
+            return;
+        }
+
+        if (event.getTo() != null && event.getTo().getWorld() != null) {
+            plugin.logDebug("Player " + player.getName() + " teleported via plugin, saving data");
+            try {
+                long startTime = System.currentTimeMillis();
+                dbManager.savePlayer(player);
+                plugin.logDebug("Saved data for teleporting player " + player.getName()
+                    + " in " + (System.currentTimeMillis() - startTime) + "ms");
+            } catch (Exception e) {
+                plugin.getLogger().severe("Failed to save data for teleporting player " + player.getName() + ": " + e.getMessage());
             }
         }
     }
@@ -260,7 +303,12 @@ public class PlayerDataListener implements Listener {
             return;
         }
         
-        // Save player data before transferring
+        // Skip if data is still loading — DB already has the correct state
+        if (plugin.isPlayerLoading(player.getUniqueId())) {
+            plugin.logDebug("Respawn-to-lobby save skipped for " + player.getName() + " — still loading data");
+            return;
+        }
+
         plugin.logDebug("Saving data for " + player.getName() + " before respawn to lobby");
         SchedulerUtils.runTaskAsync(plugin, () -> {
             try {
@@ -287,6 +335,10 @@ public class PlayerDataListener implements Listener {
 
     private void queueImmediateXpSave(Player player) {
         if (!plugin.isSyncXp() || !plugin.getConfig().getBoolean("autosave.on_xp_change", true)) {
+            return;
+        }
+        if (plugin.isPlayerLoading(player.getUniqueId())) {
+            plugin.logDebug("XP save skipped for " + player.getName() + " — still loading data");
             return;
         }
 

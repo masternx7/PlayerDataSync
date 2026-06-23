@@ -79,7 +79,7 @@ public class ServerSwitchListener implements Listener {
                 }
 
                 if (saveSuccessful) {
-                    if (plugin.getConfigManager() != null && plugin.getConfigManager().shouldShowSyncMessages() 
+                    if (plugin.getConfigManager() != null && plugin.getConfigManager().shouldShowSyncMessages()
                         && player.hasPermission("playerdatasync.message.show.saving")) {
                         player.sendMessage(messageManager.get("prefix") + " " + messageManager.get("server_switch_saved"));
                     }
@@ -90,7 +90,12 @@ public class ServerSwitchListener implements Listener {
                         plugin.getNmsHandler().setItemInOffHand(player, null);
                     }
                     player.updateInventory();
-                } else if (plugin.getConfigManager() != null && plugin.getConfigManager().shouldShowSyncMessages() 
+
+                    // Mark the player as mid-switch so that the upcoming PlayerQuitEvent
+                    // (fired when BungeeCord drops the connection) does NOT save the now-
+                    // cleared inventory and overwrite the good DB record we just wrote.
+                    plugin.setPlayerSwitchingServer(player.getUniqueId(), true);
+                } else if (plugin.getConfigManager() != null && plugin.getConfigManager().shouldShowSyncMessages()
                     && player.hasPermission("playerdatasync.message.show.errors")) {
                     player.sendMessage(messageManager.get("prefix") + " "
                         + messageManager.get("sync_failed").replace("{error}", "Unable to save data before server switch."));

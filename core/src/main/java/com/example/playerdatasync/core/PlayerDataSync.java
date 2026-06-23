@@ -33,7 +33,10 @@ import java.io.FileInputStream;
 import java.io.FileWriter;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.StringJoiner;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 
 public class PlayerDataSync extends JavaPlugin {
@@ -82,6 +85,19 @@ public class PlayerDataSync extends JavaPlugin {
     private FastStatsManager fastStatsManager;
     private String nmsVersionString = "Unknown";
     private long lastSaveDurationMs = 0;
+
+    /** Players currently loading their data from the database. Autosave and other
+     *  background saves must skip these players to avoid overwriting the DB record
+     *  with stale (default/spawn) inventory before the real data is applied. */
+    private final Set<UUID> loadingPlayers = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Players who have just issued a /server switch command.  After a successful
+     * pre-switch save their inventory is cleared on the old server; the subsequent
+     * PlayerQuitEvent must NOT write that cleared state back to the DB (it would
+     * overwrite the good record).  Cleared by onPlayerQuit.
+     */
+    private final Set<UUID> switchingServerPlayers = ConcurrentHashMap.newKeySet();
 
     @Override
     public void onEnable() {
@@ -221,6 +237,14 @@ public class PlayerDataSync extends JavaPlugin {
 
         autosaveIntervalSeconds = getConfig().getInt("autosave.interval", 1);
 
+        if (databaseType.equalsIgnoreCase("mongodb")) {
+            // databaseManager = new MongoDatabaseManager(this); // To be implemented
+        } else {
+            databaseManager = new com.example.playerdatasync.database.SQLDatabaseManager(this);
+        }
+        databaseManager.initialize();
+
+        // Schedule autosave AFTER databaseManager is ready to avoid NPE on first tick
         if (autosaveIntervalSeconds > 0) {
             long ticks = autosaveIntervalSeconds * 20L;
             autosaveTask = SchedulerUtils.runTaskTimerAsync(this, () -> {
@@ -230,6 +254,13 @@ public class PlayerDataSync extends JavaPlugin {
                     long startTime = System.currentTimeMillis();
 
                     for (Player player : Bukkit.getOnlinePlayers()) {
+                        // Skip players whose data is still being loaded from the DB.
+                        // Writing a snapshot of their default/spawn inventory here would
+                        // overwrite the correct data before it is applied (join race condition).
+                        if (isPlayerLoading(player.getUniqueId())) {
+                            logDebug("Autosave skipping " + player.getName() + " — still loading data");
+                            continue;
+                        }
                         try {
                             if (databaseManager.savePlayer(player)) {
                                 savedCount++;
@@ -257,13 +288,6 @@ public class PlayerDataSync extends JavaPlugin {
                 getLogger().info("Folia detected - using async scheduler for autosave");
             }
         }
-
-        if (databaseType.equalsIgnoreCase("mongodb")) {
-            // databaseManager = new MongoDatabaseManager(this); // To be implemented
-        } else {
-            databaseManager = new com.example.playerdatasync.database.SQLDatabaseManager(this);
-        }
-        databaseManager.initialize();
 
         boolean invSeeIntegration = getConfig().getBoolean("integrations.invsee", true);
         boolean openInvIntegration = getConfig().getBoolean("integrations.openinv", true);
@@ -616,13 +640,7 @@ public class PlayerDataSync extends JavaPlugin {
         // Extended sync options with version checks
         syncArmor = getConfig().getBoolean("sync.armor", true);
 
-        // Offhand requires 1.9+
-        syncOffhand = VersionCompatibility.isOffhandSupported() &&
-                getConfig().getBoolean("sync.offhand", true);
-        if (!VersionCompatibility.isOffhandSupported() && getConfig().getBoolean("sync.offhand", true)) {
-            getLogger().info("Offhand sync disabled - requires Minecraft 1.9+");
-            getConfig().set("sync.offhand", false);
-        }
+        syncOffhand = getConfig().getBoolean("sync.offhand", true);
 
         syncEffects = getConfig().getBoolean("sync.effects", true);
         syncStatistics = getConfig().getBoolean("sync.statistics", true);
@@ -711,6 +729,10 @@ public class PlayerDataSync extends JavaPlugin {
                         long startTime = System.currentTimeMillis();
 
                         for (Player player : Bukkit.getOnlinePlayers()) {
+                            if (isPlayerLoading(player.getUniqueId())) {
+                                logDebug("Autosave skipping " + player.getName() + " — still loading data");
+                                continue;
+                            }
                             try {
                                 if (databaseManager.savePlayer(player)) {
                                     savedCount++;
@@ -946,10 +968,9 @@ public class PlayerDataSync extends JavaPlugin {
     }
 
     /**
-     * Check server version compatibility and log warnings if needed
+     * Verify that the server is running Minecraft 1.21.x and log warnings if not.
      */
     private void checkVersionCompatibility() {
-        // Check if version checking is enabled in config
         if (!getConfig().getBoolean("compatibility.version_check", true)) {
             getLogger().info("Version compatibility checking is disabled in config");
             return;
@@ -959,71 +980,25 @@ public class PlayerDataSync extends JavaPlugin {
             String serverVersion = Bukkit.getServer().getBukkitVersion();
             getLogger().info("Server version: " + serverVersion);
 
-            // Check if we're running on a supported version range (1.8 to 1.21.11)
-            boolean isSupportedVersion = false;
-            String versionInfo = "";
-
-            // Check for supported versions
-            if (com.example.playerdatasync.utils.VersionCompatibility.isVersion1_8()) {
-                isSupportedVersion = true;
-                versionInfo = "Minecraft 1.8 - Full compatibility confirmed";
-            } else if (com.example.playerdatasync.utils.VersionCompatibility.isVersion1_9_to_1_11()) {
-                isSupportedVersion = true;
-                versionInfo = "Minecraft 1.9-1.11 - Full compatibility confirmed";
-            } else if (com.example.playerdatasync.utils.VersionCompatibility.isVersion1_12()) {
-                isSupportedVersion = true;
-                versionInfo = "Minecraft 1.12 - Full compatibility confirmed";
-            } else if (com.example.playerdatasync.utils.VersionCompatibility.isVersion1_13_to_1_16()) {
-                isSupportedVersion = true;
-                versionInfo = "Minecraft 1.13-1.16 - Full compatibility confirmed";
-            } else if (com.example.playerdatasync.utils.VersionCompatibility.isVersion1_17()) {
-                isSupportedVersion = true;
-                versionInfo = "Minecraft 1.17 - Full compatibility confirmed";
-            } else if (com.example.playerdatasync.utils.VersionCompatibility.isVersion1_18_to_1_20()) {
-                isSupportedVersion = true;
-                versionInfo = "Minecraft 1.18-1.20 - Full compatibility confirmed";
-            } else if (com.example.playerdatasync.utils.VersionCompatibility.isVersion1_21_Plus()) {
-                isSupportedVersion = true;
-                versionInfo = "Minecraft 1.21+ - Full compatibility confirmed";
-            }
-
-            if (isSupportedVersion) {
-                getLogger().info("✅ " + versionInfo);
+            if (com.example.playerdatasync.utils.VersionCompatibility.isVersion1_21_Plus()) {
+                getLogger().info("Running on Minecraft "
+                        + com.example.playerdatasync.utils.VersionCompatibility.getVersionString()
+                        + " — supported.");
             } else {
                 getLogger().warning("================================================");
                 getLogger().warning("VERSION COMPATIBILITY WARNING:");
-                getLogger().warning("This plugin supports Minecraft 1.8 to 1.21.11");
+                getLogger().warning("This build of PlayerDataSync targets Minecraft 1.21.x.");
                 getLogger().warning("Current server version: " + serverVersion);
-                getLogger().warning("Some features may not work correctly");
-                getLogger().warning("Consider updating to a supported version");
+                getLogger().warning("Older versions are NOT supported. Update your server.");
                 getLogger().warning("================================================");
             }
 
-            // Test critical API methods with version checks
-            if (com.example.playerdatasync.utils.VersionCompatibility.isAttributesSupported()) {
-                try {
-                    Class.forName("org.bukkit.attribute.Attribute");
-                    getLogger().info("Attribute API availability: OK");
-                } catch (Exception e) {
-                    getLogger().severe("CRITICAL: Attribute API classes not found!");
-                }
-            } else {
-                getLogger().info("Attribute API not available (requires 1.9+) - attribute sync will be disabled");
+            // Validate Attribute API (always present in 1.21, but check for safety)
+            try {
+                Class.forName("org.bukkit.attribute.Attribute");
+            } catch (ClassNotFoundException e) {
+                getLogger().severe("CRITICAL: Attribute API not found — is this really 1.21?");
             }
-
-            // Log feature availability
-            if (!com.example.playerdatasync.utils.VersionCompatibility.isOffhandSupported()) {
-                getLogger().info("ℹ️  Offhand sync disabled (requires 1.9+)");
-            }
-            if (!com.example.playerdatasync.utils.VersionCompatibility.isAdvancementsSupported()) {
-                getLogger().info("ℹ️  Advancements sync disabled (requires 1.12+)");
-            }
-
-            // Log compatibility summary
-            getLogger().info("✅ Running on Minecraft "
-                    + com.example.playerdatasync.utils.VersionCompatibility.getVersionString() +
-                    " - Full compatibility confirmed");
-
         } catch (Exception e) {
             getLogger().warning("Could not perform version compatibility check: " + e.getMessage());
         }
@@ -1227,6 +1202,38 @@ public class PlayerDataSync extends JavaPlugin {
 
     public boolean isDebugEnabled() {
         return configManager != null && configManager.isDebugMode();
+    }
+
+    // -----------------------------------------------------------------------
+    // Player loading state — prevents background saves from racing with load
+    // -----------------------------------------------------------------------
+
+    /** Returns true while the player's data is still being fetched/applied from DB. */
+    public boolean isPlayerLoading(UUID uuid) {
+        return loadingPlayers.contains(uuid);
+    }
+
+    /** Mark/unmark a player as currently loading. Called by PlayerDataListener. */
+    public void setPlayerLoading(UUID uuid, boolean loading) {
+        if (loading) {
+            loadingPlayers.add(uuid);
+        } else {
+            loadingPlayers.remove(uuid);
+        }
+    }
+
+    /** Returns true when a /server switch was initiated and inventory was already cleared. */
+    public boolean isPlayerSwitchingServer(UUID uuid) {
+        return switchingServerPlayers.contains(uuid);
+    }
+
+    /** Mark/unmark a player as switching server. Called by ServerSwitchListener and PlayerDataListener. */
+    public void setPlayerSwitchingServer(UUID uuid, boolean switching) {
+        if (switching) {
+            switchingServerPlayers.add(uuid);
+        } else {
+            switchingServerPlayers.remove(uuid);
+        }
     }
 
     public boolean isPerformanceLoggingEnabled() {

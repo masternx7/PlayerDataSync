@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.sql.*;
 import java.util.Iterator;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 
@@ -29,6 +30,23 @@ public class SQLDatabaseManager implements DatabaseManager {
     // Cache is initialized but not yet used in current implementation
     @SuppressWarnings("unused")
     private final PlayerDataCache cache;
+
+    /**
+     * Tracks the System.currentTimeMillis() at which each player's snapshot was
+     * captured for the most recently *completed* DB write.  Before writing a new
+     * snapshot we compare its capture timestamp against this value: if the new
+     * snapshot is older than the last successfully written one we discard it.
+     *
+     * <p>This prevents the quit-race scenario where:
+     * <ol>
+     *   <li>Autosave captures a snapshot at T=0 (player has 10 items)</li>
+     *   <li>Player picks up 5 more items</li>
+     *   <li>Quit-save captures + writes a snapshot at T=200ms (15 items) → correct</li>
+     *   <li>Autosave's async DB write arrives at T=300ms (10-item snapshot) → would
+     *       overwrite the correct data unless we detect it is stale</li>
+     * </ol>
+     */
+    private final ConcurrentHashMap<UUID, Long> lastSaveCaptureTime = new ConcurrentHashMap<>();
 
     // Performance monitoring
     private long totalSaveTime = 0;
@@ -235,6 +253,17 @@ public class SQLDatabaseManager implements DatabaseManager {
                 return false;
             }
 
+            // Stale-write guard: if a more recent snapshot was already successfully
+            // written to the DB, discard this (older) one to avoid rolling back the
+            // player's data (quit-race condition).
+            Long lastCapture = lastSaveCaptureTime.get(snapshot.uuid);
+            if (lastCapture != null && snapshot.captureTime < lastCapture) {
+                plugin.logDebug("Discarding stale save for " + snapshot.playerName
+                    + " (snapshot at " + snapshot.captureTime + " ms < last committed save at "
+                    + lastCapture + " ms)");
+                return false;
+            }
+
             Connection connection = plugin.getConnection();
             if (connection == null) {
                 plugin.getLogger().severe("Database connection unavailable");
@@ -267,6 +296,10 @@ public class SQLDatabaseManager implements DatabaseManager {
                 ps.setString(23, plugin.getConfig().getString("server.id", "default"));
 
                 ps.executeUpdate();
+
+                // Record this snapshot's capture time as the latest committed save,
+                // so any in-flight older snapshot will be discarded when it arrives.
+                lastSaveCaptureTime.put(snapshot.uuid, snapshot.captureTime);
 
                 long saveTime = System.currentTimeMillis() - startTime;
                 totalSaveTime += saveTime;
@@ -319,6 +352,7 @@ public class SQLDatabaseManager implements DatabaseManager {
 
     private PlayerSnapshot capturePlayerSnapshot(Player player) {
         PlayerSnapshot snapshot = new PlayerSnapshot(player.getUniqueId(), player.getName());
+        snapshot.captureTime = System.currentTimeMillis();
 
         if (plugin.isSyncCoordinates() || plugin.isSyncPosition()) {
             Location loc = player.getLocation();
@@ -1510,6 +1544,8 @@ public class SQLDatabaseManager implements DatabaseManager {
     private static class PlayerSnapshot {
         private final UUID uuid;
         private final String playerName;
+        /** Wall-clock time (ms) when the snapshot was captured on the main thread. */
+        private long captureTime = 0;
         private String worldName = null;
         private double x = 0;
         private double y = 0;
