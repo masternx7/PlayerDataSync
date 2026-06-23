@@ -6,7 +6,7 @@
     <parent>
         <groupId>com.example</groupId>
         <artifactId>PlayerDataSync-Parent</artifactId>
-        <version>26.3.6-SNAPSHOT</version>
+        <version>26.3.7-SNAPSHOT</version>
     </parent>
 
     <artifactId>PlayerDataSync</artifactId>
@@ -91,13 +91,7 @@
             <scope>compile</scope>
         </dependency>
 
-        <!-- Connection Pooling -->
-        <dependency>
-            <groupId>com.zaxxer</groupId>
-            <artifactId>HikariCP</artifactId>
-            <version>5.1.0</version>
-            <scope>compile</scope>
-        </dependency>
+        <!-- Connection Pooling: custom pool in ConnectionPool.java (HikariCP not used) -->
 
         <!-- Metrics -->
         <dependency>
@@ -149,23 +143,11 @@
             <scope>provided</scope>
         </dependency>
 
-        <!-- JSON & Compression -->
+        <!-- JSON -->
         <dependency>
             <groupId>com.google.code.gson</groupId>
             <artifactId>gson</artifactId>
             <version>2.10.1</version>
-            <scope>compile</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.apache.commons</groupId>
-            <artifactId>commons-compress</artifactId>
-            <version>1.25.0</version>
-            <scope>compile</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.apache.commons</groupId>
-            <artifactId>commons-lang3</artifactId>
-            <version>3.14.0</version>
             <scope>compile</scope>
         </dependency>
 
@@ -206,14 +188,36 @@
                 </configuration>
             </plugin>
 
-            <!-- Jar Plugin -->
+            <!-- Jar Plugin: thin plugin JAR (external deps go to libs/) -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-jar-plugin</artifactId>
                 <version>3.2.2</version>
             </plugin>
 
-            <!-- Shade Plugin for Dependencies & Internal Modules -->
+            <!-- Copy runtime dependencies into target/libs/ -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.6.1</version>
+                <executions>
+                    <execution>
+                        <id>copy-runtime-libraries</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>copy-dependencies</goal>
+                        </goals>
+                        <configuration>
+                            <outputDirectory>${project.build.directory}/libs</outputDirectory>
+                            <includeScope>runtime</includeScope>
+                            <excludeGroupIds>com.example</excludeGroupIds>
+                            <excludeTransitive>false</excludeTransitive>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!-- Shade only internal modules (api + v1_21_R1) into the plugin JAR -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-shade-plugin</artifactId>
@@ -226,7 +230,12 @@
                         </goals>
                         <configuration>
                             <createDependencyReducedPom>false</createDependencyReducedPom>
-                            <!-- Needed so NMS modules don't pollute the jar with useless classes -->
+                            <artifactSet>
+                                <includes>
+                                    <include>com.example:PlayerDataSync-API</include>
+                                    <include>com.example:v1_21_R1</include>
+                                </includes>
+                            </artifactSet>
                             <filters>
                                 <filter>
                                     <artifact>*:*</artifact>
@@ -238,28 +247,28 @@
                                     </excludes>
                                 </filter>
                             </filters>
-                            <relocations>
-                                <relocation>
-                                    <pattern>org.bstats</pattern>
-                                    <shadedPattern>com.example.playerdatasync.libs.bstats</shadedPattern>
-                                </relocation>
-                                <relocation>
-                                    <pattern>com.zaxxer.hikari</pattern>
-                                    <shadedPattern>com.example.playerdatasync.libs.hikari</shadedPattern>
-                                </relocation>
-                                <relocation>
-                                    <pattern>com.google.gson</pattern>
-                                    <shadedPattern>com.example.playerdatasync.libs.gson</shadedPattern>
-                                </relocation>
-                                <relocation>
-                                    <pattern>org.apache.commons</pattern>
-                                    <shadedPattern>com.example.playerdatasync.libs.commons</shadedPattern>
-                                </relocation>
-                                <relocation>
-                                    <pattern>dev.faststats</pattern>
-                                    <shadedPattern>com.example.playerdatasync.libs.faststats</shadedPattern>
-                                </relocation>
-                            </relocations>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!-- Distribution ZIP: plugin JAR + libs/ folder -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-assembly-plugin</artifactId>
+                <version>3.6.0</version>
+                <executions>
+                    <execution>
+                        <id>package-distribution</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>single</goal>
+                        </goals>
+                        <configuration>
+                            <appendAssemblyId>true</appendAssemblyId>
+                            <descriptors>
+                                <descriptor>src/assembly/distribution.xml</descriptor>
+                            </descriptors>
                         </configuration>
                     </execution>
                 </executions>

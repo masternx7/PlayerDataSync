@@ -1,5 +1,5 @@
 name: PlayerDataSync
-main: com.example.playerdatasync.core.PlayerDataSync
+main: com.example.playerdatasync.core.PlayerDataSyncBootstrap
 version: ${project.version}
 api-version: "1.21"
 load: STARTUP

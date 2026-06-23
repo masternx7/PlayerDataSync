@@ -7,7 +7,6 @@ import org.bukkit.entity.Player;
 import org.bukkit.plugin.RegisteredServiceProvider;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
-import org.bstats.bukkit.Metrics;
 import net.milkbowl.vault.economy.Economy;
 
 import com.example.playerdatasync.database.ConnectionPool;
@@ -40,6 +39,17 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 
 public class PlayerDataSync extends JavaPlugin {
+
+    private static PlayerDataSync instance;
+
+    public static PlayerDataSync getInstance() {
+        return instance;
+    }
+
+    static void setInstance(PlayerDataSync plugin) {
+        instance = plugin;
+    }
+
     private Connection connection;
     private ConnectionPool connectionPool;
     private String databaseType;
