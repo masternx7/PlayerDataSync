@@ -1,6 +1,5 @@
 package com.example.playerdatasync.listeners;
 
-import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -22,7 +21,6 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import com.example.playerdatasync.core.PlayerDataSync;
 import com.example.playerdatasync.database.DatabaseManager;
-import com.example.playerdatasync.nms.NMSHandler;
 import com.example.playerdatasync.managers.MessageManager;
 import com.example.playerdatasync.utils.SchedulerUtils;
 
@@ -52,7 +50,8 @@ public class PlayerDataListener implements Listener {
         // we are still fetching the real data.  This prevents the join race condition
         // where autosave captures an empty inventory, writes it to the DB, and the
         // subsequent loadPlayer query then reads back that empty (wrong) record.
-        plugin.setPlayerLoading(player.getUniqueId(), true);
+        // Epoch is bumped so a previous session's delayed apply cannot land on this join.
+        final int loadEpoch = plugin.beginPlayerLoad(player.getUniqueId());
 
         if (plugin.getConfigManager() != null && plugin.getConfigManager().shouldShowSyncMessages()
             && player.hasPermission("playerdatasync.message.show.loading")) {
@@ -65,7 +64,8 @@ public class PlayerDataListener implements Listener {
                 dbManager.loadPlayer(player);
                 plugin.getProfileManager().record("PlayerJoin-Load", System.currentTimeMillis() - start);
 
-                if (player.isOnline() && plugin.getConfigManager() != null
+                if (player.isOnline() && plugin.isCurrentLoadEpoch(player.getUniqueId(), loadEpoch)
+                    && plugin.getConfigManager() != null
                     && plugin.getConfigManager().shouldShowSyncMessages()
                     && player.hasPermission("playerdatasync.message.show.loaded")) {
                     SchedulerUtils.runTask(plugin, player, () ->
@@ -73,22 +73,27 @@ public class PlayerDataListener implements Listener {
                 }
             } catch (Exception e) {
                 plugin.getLogger().severe("Error loading data for " + player.getName() + ": " + e.getMessage());
-                if (player.isOnline() && plugin.getConfigManager() != null
+                if (player.isOnline() && plugin.isCurrentLoadEpoch(player.getUniqueId(), loadEpoch)
+                    && plugin.getConfigManager() != null
                     && plugin.getConfigManager().shouldShowSyncMessages()) {
                     SchedulerUtils.runTask(plugin, player, () ->
                         player.sendMessage(messageManager.get("prefix") + " " + messageManager.get("load_failed")));
                 }
             } finally {
                 // Keep the guard up long enough for all runTask / runTaskLater callbacks
-                // inside loadPlayer to finish applying data on the main thread.
+                // inside loadPlayer to finish applying data on the player's region thread.
                 // Economy retry can take up to 25 ticks; add a 15-tick buffer → 40 ticks.
                 SchedulerUtils.runTaskLater(plugin, player, () ->
-                    plugin.setPlayerLoading(player.getUniqueId(), false), 40L);
+                    plugin.completePlayerLoad(player.getUniqueId(), loadEpoch), 40L);
             }
         }, 1L);
 
         if (plugin.getNmsHandler() != null) {
-            SchedulerUtils.runTaskLater(plugin, player, () -> plugin.getNmsHandler().handlePlayerJoinAdvancements(player), 2L);
+            SchedulerUtils.runTaskLater(plugin, player, () -> {
+                if (player.isOnline() && plugin.isCurrentLoadEpoch(player.getUniqueId(), loadEpoch)) {
+                    plugin.getNmsHandler().handlePlayerJoinAdvancements(player);
+                }
+            }, 2L);
         }
     }
 
@@ -100,7 +105,11 @@ public class PlayerDataListener implements Listener {
 
         // Capture and clear the loading flag atomically before any decision.
         boolean wasLoading = plugin.isPlayerLoading(player.getUniqueId());
-        plugin.setPlayerLoading(player.getUniqueId(), false);
+        if (wasLoading) {
+            plugin.cancelPlayerLoad(player.getUniqueId());
+        } else {
+            plugin.setPlayerLoading(player.getUniqueId(), false);
+        }
 
         // If the player quit (or was kicked) before their data finished loading,
         // the DB still holds the correct data from their last session.

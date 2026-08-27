@@ -5,6 +5,7 @@ import com.example.playerdatasync.core.PlayerDataSync;
 import com.example.playerdatasync.managers.BackupManager;
 import com.example.playerdatasync.managers.MessageManager;
 import com.example.playerdatasync.utils.InventoryUtils;
+import com.example.playerdatasync.utils.SchedulerUtils;
 import com.example.playerdatasync.utils.VersionCompatibility;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
@@ -127,21 +128,28 @@ public class SyncCommand implements CommandExecutor, TabCompleter {
                         messageManager.get("player_not_found").replace("{player}", args[1]));
                 return true;
             }
-            try {
-                boolean saved = plugin.getDatabaseManager().savePlayer(target);
-                sender.sendMessage(messageManager.get("prefix") + " " +
-                        (saved ? messageManager.get("manual_save_success")
-                                : messageManager.get("manual_save_failed").replace("{error}", "Unable to persist player data.")));
-            } catch (Exception e) {
-                sender.sendMessage(messageManager.get("prefix") + " " +
-                        messageManager.get("manual_save_failed").replace("{error}", e.getMessage()));
-            }
+            SchedulerUtils.runTaskAsync(plugin, () -> {
+                try {
+                    boolean saved = plugin.getDatabaseManager().savePlayer(target);
+                    sender.sendMessage(messageManager.get("prefix") + " " +
+                            (saved ? messageManager.get("manual_save_success")
+                                    : messageManager.get("manual_save_failed").replace("{error}", "Unable to persist player data.")));
+                } catch (Exception e) {
+                    sender.sendMessage(messageManager.get("prefix") + " " +
+                            messageManager.get("manual_save_failed").replace("{error}", e.getMessage()));
+                }
+            });
         } else {
-            int savedCount = 0;
-            for (Player player : Bukkit.getOnlinePlayers()) {
-                if (plugin.getDatabaseManager().savePlayer(player)) savedCount++;
-            }
-            sender.sendMessage(messageManager.get("prefix") + " Saved data for " + savedCount + " players.");
+            SchedulerUtils.runTaskAsync(plugin, () -> {
+                int savedCount = 0;
+                for (Player player : new ArrayList<>(Bukkit.getOnlinePlayers())) {
+                    if (plugin.isPlayerLoading(player.getUniqueId())) {
+                        continue;
+                    }
+                    if (plugin.getDatabaseManager().savePlayer(player)) savedCount++;
+                }
+                sender.sendMessage(messageManager.get("prefix") + " Saved data for " + savedCount + " players.");
+            });
         }
         return true;
     }

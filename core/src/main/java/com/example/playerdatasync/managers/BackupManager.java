@@ -1,8 +1,5 @@
 package com.example.playerdatasync.managers;
 
-import org.bukkit.Bukkit;
-import org.bukkit.scheduler.BukkitTask;
-
 import java.io.*;
 import java.nio.file.*;
 import java.sql.*;
@@ -21,7 +18,7 @@ import com.example.playerdatasync.utils.SchedulerUtils;
  */
 public class BackupManager {
     private final PlayerDataSync plugin;
-    private BukkitTask backupTask;
+    private SchedulerUtils.CancellableTask backupTask;
     private final SimpleDateFormat dateFormat = new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss");
     
     public BackupManager(PlayerDataSync plugin) {
@@ -59,7 +56,7 @@ public class BackupManager {
      */
     public void stopAutomaticBackups() {
         if (backupTask != null) {
-            backupTask.cancel();
+            SchedulerUtils.cancel(backupTask);
             backupTask = null;
             plugin.getLogger().info("Automatic backups disabled");
         }

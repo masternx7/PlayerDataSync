@@ -6,7 +6,6 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.RegisteredServiceProvider;
 import org.bukkit.plugin.java.JavaPlugin;
-import org.bukkit.scheduler.BukkitTask;
 import org.bstats.bukkit.Metrics;
 import net.milkbowl.vault.economy.Economy;
 
@@ -33,10 +32,12 @@ import java.io.FileInputStream;
 import java.io.FileWriter;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.ArrayList;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 
 public class PlayerDataSync extends JavaPlugin {
@@ -79,7 +80,7 @@ public class PlayerDataSync extends JavaPlugin {
     private ProfileManager profileManager;
     private InventoryViewerIntegrationManager inventoryViewerIntegrationManager;
     private int autosaveIntervalSeconds;
-    private BukkitTask autosaveTask;
+    private SchedulerUtils.CancellableTask autosaveTask;
     private MessageManager messageManager;
     private BStatsManager bStatsManager;
     private FastStatsManager fastStatsManager;
@@ -90,6 +91,9 @@ public class PlayerDataSync extends JavaPlugin {
      *  background saves must skip these players to avoid overwriting the DB record
      *  with stale (default/spawn) inventory before the real data is applied. */
     private final Set<UUID> loadingPlayers = ConcurrentHashMap.newKeySet();
+    /** Bumped on each join-load start and on cancel so in-flight apply/save from a
+     *  previous session cannot land on a new session (duplicate / overwrite). */
+    private final ConcurrentHashMap<UUID, AtomicInteger> loadEpochs = new ConcurrentHashMap<>();
 
     /**
      * Players who have just issued a /server switch command.  After a successful
@@ -253,7 +257,7 @@ public class PlayerDataSync extends JavaPlugin {
                     int savedCount = 0;
                     long startTime = System.currentTimeMillis();
 
-                    for (Player player : Bukkit.getOnlinePlayers()) {
+                    for (Player player : new ArrayList<>(Bukkit.getOnlinePlayers())) {
                         // Skip players whose data is still being loaded from the DB.
                         // Writing a snapshot of their default/spawn inventory here would
                         // overwrite the correct data before it is applied (join race condition).
@@ -318,7 +322,9 @@ public class PlayerDataSync extends JavaPlugin {
         new UpdateChecker(this, messageManager).check();
 
         if (SchedulerUtils.isFolia()) {
-            getLogger().info("Folia detected - using Folia-compatible schedulers");
+            getLogger().info("Folia detected - using entity/region schedulers (folia-supported)");
+        } else if (SchedulerUtils.hasRegionSchedulers()) {
+            getLogger().info("Paper region schedulers detected - using Folia-safe task API");
         }
 
         getLogger().info("PlayerDataSync enabled successfully!");
@@ -373,7 +379,7 @@ public class PlayerDataSync extends JavaPlugin {
 
         // Cancel autosave task
         if (autosaveTask != null) {
-            autosaveTask.cancel();
+            SchedulerUtils.cancel(autosaveTask);
             autosaveTask = null;
             getLogger().info("Autosave task cancelled");
         }
@@ -405,7 +411,7 @@ public class PlayerDataSync extends JavaPlugin {
 
                 // Save all players synchronously to ensure data is persisted
                 // This prevents race conditions where economy balance might not be saved
-                for (Player player : Bukkit.getOnlinePlayers()) {
+                for (Player player : new ArrayList<>(Bukkit.getOnlinePlayers())) {
                     try {
                         // Force economy balance refresh before save
                         if (syncEconomy && economyProvider != null) {
@@ -718,7 +724,7 @@ public class PlayerDataSync extends JavaPlugin {
         if (newIntervalSeconds != autosaveIntervalSeconds) {
             autosaveIntervalSeconds = newIntervalSeconds;
             if (autosaveTask != null) {
-                autosaveTask.cancel();
+                SchedulerUtils.cancel(autosaveTask);
                 autosaveTask = null;
             }
             if (autosaveIntervalSeconds > 0) {
@@ -728,7 +734,7 @@ public class PlayerDataSync extends JavaPlugin {
                         int savedCount = 0;
                         long startTime = System.currentTimeMillis();
 
-                        for (Player player : Bukkit.getOnlinePlayers()) {
+                        for (Player player : new ArrayList<>(Bukkit.getOnlinePlayers())) {
                             if (isPlayerLoading(player.getUniqueId())) {
                                 logDebug("Autosave skipping " + player.getName() + " — still loading data");
                                 continue;
@@ -1213,10 +1219,49 @@ public class PlayerDataSync extends JavaPlugin {
         return loadingPlayers.contains(uuid);
     }
 
+    /**
+     * Mark the start of a join-load. Returns an epoch that in-flight apply callbacks
+     * must still match; a quit/rejoin bumps the epoch so stale inventory cannot land.
+     */
+    public int beginPlayerLoad(UUID uuid) {
+        int epoch = loadEpochs.computeIfAbsent(uuid, key -> new AtomicInteger()).incrementAndGet();
+        loadingPlayers.add(uuid);
+        return epoch;
+    }
+
+    public int getLoadEpoch(UUID uuid) {
+        AtomicInteger epoch = loadEpochs.get(uuid);
+        return epoch == null ? 0 : epoch.get();
+    }
+
+    public boolean isCurrentLoadEpoch(UUID uuid, int epoch) {
+        AtomicInteger current = loadEpochs.get(uuid);
+        if (current == null) {
+            return true;
+        }
+        return current.get() == epoch;
+    }
+
+    /** Clear the loading guard only if this is still the same load session. */
+    public void completePlayerLoad(UUID uuid, int epoch) {
+        if (isCurrentLoadEpoch(uuid, epoch)) {
+            loadingPlayers.remove(uuid);
+        }
+    }
+
+    /**
+     * Abort an in-flight load (quit/kick during load). Bumps the epoch so scheduled
+     * apply/teleport callbacks from that session are ignored.
+     */
+    public void cancelPlayerLoad(UUID uuid) {
+        loadingPlayers.remove(uuid);
+        loadEpochs.computeIfAbsent(uuid, key -> new AtomicInteger()).incrementAndGet();
+    }
+
     /** Mark/unmark a player as currently loading. Called by PlayerDataListener. */
     public void setPlayerLoading(UUID uuid, boolean loading) {
         if (loading) {
-            loadingPlayers.add(uuid);
+            beginPlayerLoad(uuid);
         } else {
             loadingPlayers.remove(uuid);
         }

@@ -9,17 +9,14 @@ import org.bukkit.inventory.ItemStack;
 
 import java.io.IOException;
 import java.sql.*;
-import java.util.Iterator;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Future;
 
 import net.milkbowl.vault.economy.Economy;
 import net.milkbowl.vault.economy.EconomyResponse;
 
 import com.example.playerdatasync.core.PlayerDataSync;
-import com.example.playerdatasync.managers.ConfigManager;
 import com.example.playerdatasync.utils.InventoryUtils;
 import com.example.playerdatasync.utils.OfflinePlayerData;
 import com.example.playerdatasync.utils.PlayerDataCache;
@@ -241,10 +238,10 @@ public class SQLDatabaseManager implements DatabaseManager {
 
         try {
             PlayerSnapshot snapshot;
-            if (SchedulerUtils.isPrimaryThread()) {
+            if (!plugin.isEnabled() || SchedulerUtils.canAccessPlayerNow(player)) {
                 snapshot = capturePlayerSnapshot(player);
             } else {
-                snapshot = SchedulerUtils.callSyncMethod(plugin, () -> capturePlayerSnapshot(player));
+                snapshot = SchedulerUtils.callOnPlayer(plugin, player, () -> capturePlayerSnapshot(player));
             }
 
             if (snapshot == null) {
@@ -468,6 +465,7 @@ public class SQLDatabaseManager implements DatabaseManager {
         long startTime = System.currentTimeMillis();
         String tableName = getTableName();
         String sql = "SELECT * FROM " + tableName + " WHERE uuid = ?";
+        final int loadEpoch = plugin.getLoadEpoch(player.getUniqueId());
 
         Connection connection = null;
         try {
@@ -481,361 +479,16 @@ public class SQLDatabaseManager implements DatabaseManager {
                 ps.setString(1, player.getUniqueId().toString());
                 try (ResultSet rs = ps.executeQuery()) {
                     if (rs.next()) {
-                        if (plugin.isSyncCoordinates() || plugin.isSyncPosition()) {
-                            String worldName = rs.getString("world");
-                            if (worldName != null && !worldName.isEmpty()) {
-                                World world = Bukkit.getWorld(worldName);
-                                if (world != null) {
-                                    Location loc = new Location(world,
-                                            rs.getDouble("x"),
-                                            rs.getDouble("y"),
-                                            rs.getDouble("z"),
-                                            rs.getFloat("yaw"),
-                                            rs.getFloat("pitch"));
-                                    SchedulerUtils.runTask(plugin, player, () -> player.teleport(loc));
-                                } else {
-                                    plugin.getLogger().warning("World " + worldName
-                                            + " not found when loading data for " + player.getName());
-                                }
-                            }
-                        }
-                        if (plugin.isSyncXp()) {
-                            int xp = rs.getInt("xp");
-                            SchedulerUtils.runTask(plugin, player, () -> applyExperience(player, xp));
-                        }
-                        if (plugin.isSyncGamemode()) {
-                            String gm = rs.getString("gamemode");
-                            if (gm != null) {
-                                GameMode mode = GameMode.valueOf(gm);
-                                SchedulerUtils.runTask(plugin, player, () -> player.setGameMode(mode));
-                            }
-                        }
-                        if (plugin.isSyncEnderchest()) {
-                            String data = rs.getString("enderchest");
-                            if (data != null) {
-                                try {
-                                    ItemStack[] items = InventoryUtils.safeItemStackArrayFromBase64(data);
-                                    // Validate enderchest size (standard enderchest is 27 slots)
-                                    if (items.length > 27) {
-                                        ItemStack[] validEnderchest = new ItemStack[27];
-                                        System.arraycopy(items, 0, validEnderchest, 0, 27);
-                                        items = validEnderchest;
-                                    } else if (items.length < 27) {
-                                        ItemStack[] extendedEnderchest = new ItemStack[27];
-                                        System.arraycopy(items, 0, extendedEnderchest, 0, items.length);
-                                        items = extendedEnderchest;
-                                    }
-                                    final ItemStack[] finalItems = items;
-                                    SchedulerUtils.runTask(plugin, player, () -> {
-                                        try {
-                                            // Set enderchest contents - this preserves all NBT data including custom
-                                            // enchantments
-                                            player.getEnderChest().setContents(finalItems);
-
-                                            // Force refresh of enderchest to ensure custom enchantments are recognized
-                                            SchedulerUtils.runTaskLater(plugin, player, () -> {
-                                                if (player.isOnline()) {
-                                                    ItemStack[] currentItems = player.getEnderChest().getContents();
-                                                    player.getEnderChest().setContents(currentItems);
-                                                    plugin.logDebug("Successfully loaded enderchest for "
-                                                            + player.getName() +
-                                                            " (" + InventoryUtils.countItems(finalItems) + " items)");
-                                                }
-                                            }, 2L); // 2 ticks delay to allow plugins to process custom enchantments
-                                        } catch (Exception e) {
-                                            plugin.getLogger().severe("Error setting enderchest for " + player.getName()
-                                                    + ": " + e.getMessage());
-                                            plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
-                                        }
-                                    });
-                                } catch (Exception e) {
-                                    plugin.getLogger().severe("Error deserializing enderchest for " + player.getName()
-                                            + ": " + e.getMessage());
-                                    plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
-                                }
-                            }
-                        }
-                        if (plugin.isSyncInventory()) {
-                            String data = rs.getString("inventory");
-                            if (data != null) {
-                                try {
-                                    ItemStack[] items = InventoryUtils.safeItemStackArrayFromBase64(data);
-                                    // Validate inventory size (standard inventory is 36 slots)
-                                    if (items.length > 36) {
-                                        // Extract only main inventory slots (0-35)
-                                        ItemStack[] mainInventory = new ItemStack[36];
-                                        System.arraycopy(items, 0, mainInventory, 0, Math.min(36, items.length));
-                                        items = mainInventory;
-                                    } else if (items.length < 36) {
-                                        // Extend to 36 slots if smaller
-                                        ItemStack[] extendedInventory = new ItemStack[36];
-                                        System.arraycopy(items, 0, extendedInventory, 0, items.length);
-                                        items = extendedInventory;
-                                    }
-                                    final ItemStack[] finalItems = items;
-                                    SchedulerUtils.runTask(plugin, player, () -> {
-                                        try {
-                                            // Set inventory contents - this preserves all NBT data including custom
-                                            // enchantments
-                                            player.getInventory().setContents(finalItems);
-                                            // Critical: Update inventory to sync with client
-                                            player.updateInventory();
-
-                                            // Force refresh of items to ensure custom enchantments (e.g.,
-                                            // ExcellentEnchants) are recognized
-                                            // Some plugins need a tick delay to process custom NBT data
-                                            SchedulerUtils.runTaskLater(plugin, player, () -> {
-                                                if (player.isOnline()) {
-                                                    // Refresh inventory by re-setting items to trigger plugin
-                                                    // processing
-                                                    ItemStack[] currentItems = player.getInventory().getContents();
-                                                    player.getInventory().setContents(currentItems);
-                                                    player.updateInventory();
-
-                                                    plugin.logDebug("Successfully loaded inventory for "
-                                                            + player.getName() +
-                                                            " (" + InventoryUtils.countItems(finalItems) + " items)");
-
-                                                    // Debug: Check for custom enchantments (e.g., ExcellentEnchants)
-                                                    if (plugin.isDebugEnabled()) {
-                                                        int customEnchantCount = 0;
-                                                        for (ItemStack item : currentItems) {
-                                                            if (item != null && item.hasItemMeta()) {
-                                                                // Check if item has enchantments (including custom
-                                                                // ones)
-                                                                if (item.getItemMeta().hasEnchants()) {
-                                                                    customEnchantCount++;
-                                                                }
-                                                            }
-                                                        }
-                                                        if (customEnchantCount > 0) {
-                                                            plugin.logDebug("Detected " + customEnchantCount
-                                                                    + " items with enchantments/metadata in inventory for "
-                                                                    + player.getName());
-                                                        }
-                                                    }
-                                                }
-                                            }, 2L); // 2 ticks delay to allow plugins to process custom enchantments
-                                        } catch (Exception e) {
-                                            plugin.getLogger().severe("Error setting inventory for " + player.getName()
-                                                    + ": " + e.getMessage());
-                                            plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
-                                        }
-                                    });
-                                } catch (Exception e) {
-                                    plugin.getLogger().severe("Error deserializing inventory for " + player.getName()
-                                            + ": " + e.getMessage());
-                                    plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
-                                }
-                            }
-                        }
-                        if (plugin.isSyncHealth()) {
-                            double health = rs.getDouble("health");
-                            SchedulerUtils.runTask(plugin, player, () -> {
-                                double maxHealth = 20.0;
-                                try {
-                                    maxHealth = plugin.getNmsHandler().getGenericMaxHealth(player);
-                                } catch (Exception e) {
-                                    maxHealth = 20.0;
-                                }
-                                player.setHealth(Math.min(health, maxHealth));
-                            });
-                        }
-                        if (plugin.isSyncHunger()) {
-                            int hunger = rs.getInt("hunger");
-                            float saturation = rs.getFloat("saturation");
-                            SchedulerUtils.runTask(plugin, player, () -> {
-                                player.setFoodLevel(hunger);
-                                player.setSaturation(saturation);
-                            });
-                        }
-                        if (plugin.isSyncArmor()) {
-                            String armorData = rs.getString("armor");
-                            if (armorData != null) {
-                                try {
-                                    ItemStack[] armor = InventoryUtils.safeItemStackArrayFromBase64(armorData);
-                                    // Normalize armor array to exactly 4 slots (boots, leggings, chestplate,
-                                    // helmet)
-                                    armor = normalizeArmorArray(armor);
-                                    final ItemStack[] finalArmor = armor;
-                                    SchedulerUtils.runTask(plugin, player, () -> {
-                                        try {
-                                            // Set armor contents - this preserves all NBT data including custom
-                                            // enchantments
-                                            player.getInventory().setArmorContents(finalArmor);
-                                            // Update inventory to sync armor with client
-                                            player.updateInventory();
-
-                                            // Force refresh of armor to ensure custom enchantments are recognized
-                                            SchedulerUtils.runTaskLater(plugin, player, () -> {
-                                                if (player.isOnline()) {
-                                                    ItemStack[] currentArmor = player.getInventory().getArmorContents();
-                                                    player.getInventory().setArmorContents(currentArmor);
-                                                    player.updateInventory();
-                                                    plugin.logDebug(
-                                                            "Successfully loaded armor for " + player.getName());
-                                                }
-                                            }, 2L); // 2 ticks delay to allow plugins to process custom enchantments
-                                        } catch (Exception e) {
-                                            plugin.getLogger().severe("Error setting armor for " + player.getName()
-                                                    + ": " + e.getMessage());
-                                            plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
-                                        }
-                                    });
-                                } catch (Exception e) {
-                                    plugin.getLogger().severe("Error deserializing armor for " + player.getName() + ": "
-                                            + e.getMessage());
-                                    plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
-                                }
-                            }
-                        }
-                        if (plugin.isSyncOffhand()
-                                && com.example.playerdatasync.utils.VersionCompatibility.isOffhandSupported()) {
-                            String offhandData = rs.getString("offhand");
-                            if (offhandData != null) {
-                                try {
-                                    ItemStack offhand = InventoryUtils.safeItemStackFromBase64(offhandData);
-                                    
-                                    // If offhand is null/AIR but inventory was > 36 slots, try to recover from inventory column
-                                    if ((offhand == null || offhand.getType() == org.bukkit.Material.AIR) && 
-                                        plugin.isSyncInventory()) {
-                                        String invData = rs.getString("inventory");
-                                        if (invData != null) {
-                                            ItemStack[] invItems = InventoryUtils.safeItemStackArrayFromBase64(invData);
-                                            if (invItems.length > 40 && invItems[40] != null && invItems[40].getType() != org.bukkit.Material.AIR) {
-                                                offhand = invItems[40];
-                                                plugin.logDebug("Recovered offhand from inventory column for " + player.getName());
-                                            }
-                                        }
-                                    }
-
-                                    final ItemStack finalOffhand = offhand;
-                                    SchedulerUtils.runTask(plugin, player, () -> {
-                                        try {
-                                            plugin.getNmsHandler().setItemInOffHand(player, finalOffhand);
-                                            player.updateInventory();
-
-                                            SchedulerUtils.runTaskLater(plugin, player, () -> {
-                                                if (player.isOnline()) {
-                                                    ItemStack currentOffhand = plugin.getNmsHandler().getItemInOffHand(player);
-                                                    plugin.getNmsHandler().setItemInOffHand(player, currentOffhand);
-                                                    player.updateInventory();
-                                                    plugin.logDebug(
-                                                            "Successfully loaded offhand for " + player.getName());
-                                                }
-                                            }, 2L);
-                                        } catch (NoSuchMethodError e) {
-                                            plugin.getLogger().warning("Offhand not supported on this version");
-                                        } catch (Exception e) {
-                                            plugin.getLogger().severe("Error setting offhand for " + player.getName()
-                                                    + ": " + e.getMessage());
-                                            plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
-                                        }
-                                    });
-                                } catch (Exception e) {
-                                    plugin.getLogger().severe("Error deserializing offhand for " + player.getName()
-                                            + ": " + e.getMessage());
-                                    plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
-                                }
-                            }
-                        }
-                        if (plugin.isSyncEffects()) {
-                            String effectsData = rs.getString("effects");
-                            if (effectsData != null) {
-                                // Fix for Issue #41: Don't restore effects immediately after death
-                                // Check if player just died (has no health or is in respawn state)
-                                SchedulerUtils.runTask(plugin, player, () -> {
-                                    // Only restore effects if player is not in death/respawn state
-                                    if (player.getHealth() > 0 && !player.isDead()) {
-                                        loadEffects(player, effectsData);
-                                    } else {
-                                        plugin.logDebug("Skipping effect restoration for " + player.getName() +
-                                                " - player appears to be dead or respawning");
-                                    }
-                                });
-                            }
-                        }
-                        if (plugin.isSyncStatistics()) {
-                            String statsData = rs.getString("statistics");
-                            if (statsData != null) {
-                                SchedulerUtils.runTask(plugin, player, () -> loadStatistics(player, statsData));
-                            }
-                        }
-                        if (plugin.isSyncAttributes()) {
-                            String attributesData = rs.getString("attributes");
-                            if (attributesData != null) {
-                                SchedulerUtils.runTask(plugin, player, () -> plugin.getNmsHandler().loadAttributes(player, attributesData));
-                            }
-                        }
-                        if (plugin.isSyncAchievements()) {
-                            String advData = rs.getString("advancements");
-                            if (plugin.getNmsHandler() != null) {
-                                plugin.getNmsHandler().seedAdvancementsFromDatabase(player.getUniqueId(), advData);
-                                if (advData == null && plugin.getConfig()
-                                        .getBoolean("performance.automatic_player_advancement_import", true)) {
-                                    SchedulerUtils.runTask(plugin, player,
-                                            () -> plugin.getNmsHandler().queueAdvancementImport(player, false));
-                                }
-                            }
-
-                            if (advData != null && !advData.isEmpty()) {
-                                String[] achievementKeys = advData.split(",");
-                                if (achievementKeys.length > 200) {
-                                    plugin.getLogger()
-                                            .warning("Large amount of achievements detected for " + player.getName() +
-                                                    " (" + achievementKeys.length
-                                                    + "). Loading in background to prevent server lag.");
-                                    SchedulerUtils.runTaskAsync(plugin, () -> {
-                                        try {
-                                            plugin.getNmsHandler().loadAdvancements(player, advData);
-                                        } catch (Exception e) {
-                                            plugin.getLogger().severe("Error loading achievements for "
-                                                    + player.getName() + ": " + e.getMessage());
-                                        }
-                                    });
-                                } else {
-                                    SchedulerUtils.runTask(plugin, player, () -> plugin.getNmsHandler().loadAdvancements(player, advData));
-                                }
-                            }
-                        }
-                        if (plugin.isSyncEconomy()) {
-                            double balance = rs.getDouble("economy");
-                            plugin.logDebug("Loading economy balance for " + player.getName() + ": " + balance);
-                            // Fix for Issue #42: Ensure economy provider is available before restoring
-                            // balance
-                            // Delay balance restoration slightly to ensure Vault is fully loaded
-                            SchedulerUtils.runTaskLater(plugin, player, () -> {
-                                // Re-check economy provider availability
-                                if (plugin.getEconomyProvider() != null) {
-                                    setPlayerBalance(player, balance);
-                                } else {
-                                    plugin.getLogger()
-                                            .warning("Economy provider not available when loading balance for " +
-                                                    player.getName() + ". Retrying in 1 second...");
-                                    // Retry after 1 second
-                                    SchedulerUtils.runTaskLater(plugin, player, () -> {
-                                        if (plugin.getEconomyProvider() != null) {
-                                            setPlayerBalance(player, balance);
-                                        } else {
-                                            plugin.getLogger().severe("Failed to restore economy balance for " +
-                                                    player.getName() + " - economy provider unavailable");
-                                        }
-                                    }, 20L);
-                                }
-                            }, 5L); // 5 ticks delay to ensure Vault is ready
-                        } else {
-                            plugin.logDebug("Economy sync disabled, skipping balance load for " + player.getName());
-                        }
+                        LoadedPlayerData loaded = readLoadedPlayerData(rs, player);
+                        dispatchLoadedPlayerData(player, loaded, loadEpoch);
                     }
                 }
 
-                // Update performance metrics
                 long loadTime = System.currentTimeMillis() - startTime;
                 totalLoadTime += loadTime;
                 loadCount++;
 
-                // Log slow loads
-                if (loadTime > 2000) { // More than 2 seconds
+                if (loadTime > 2000) {
                     plugin.getLogger().warning("Slow load detected for " + player.getName() + ": " + loadTime + "ms");
                 }
 
@@ -846,6 +499,356 @@ public class SQLDatabaseManager implements DatabaseManager {
             }
         } catch (Exception e) {
             plugin.getLogger().severe("Unexpected error loading player " + player.getName() + ": " + e.getMessage());
+        }
+    }
+
+    /**
+     * Copy every column we need before the ResultSet closes. Deserialization stays
+     * off the region thread so we do not stall the player while parsing NBT.
+     */
+    private LoadedPlayerData readLoadedPlayerData(ResultSet rs, Player player) throws SQLException {
+        LoadedPlayerData loaded = new LoadedPlayerData();
+
+        if (plugin.isSyncCoordinates() || plugin.isSyncPosition()) {
+            String worldName = rs.getString("world");
+            if (worldName != null && !worldName.isEmpty()) {
+                World world = Bukkit.getWorld(worldName);
+                if (world != null) {
+                    loaded.location = new Location(world, rs.getDouble("x"), rs.getDouble("y"), rs.getDouble("z"),
+                            rs.getFloat("yaw"), rs.getFloat("pitch"));
+                } else {
+                    plugin.getLogger().warning(
+                            "World " + worldName + " not found when loading data for " + player.getName());
+                }
+            }
+        }
+
+        if (plugin.isSyncXp()) {
+            loaded.xp = rs.getInt("xp");
+        }
+        if (plugin.isSyncGamemode()) {
+            String gm = rs.getString("gamemode");
+            if (gm != null) {
+                try {
+                    loaded.gamemode = GameMode.valueOf(gm);
+                } catch (IllegalArgumentException e) {
+                    plugin.getLogger().warning("Unknown gamemode '" + gm + "' for " + player.getName());
+                }
+            }
+        }
+        if (plugin.isSyncEnderchest()) {
+            String data = rs.getString("enderchest");
+            if (data != null) {
+                try {
+                    ItemStack[] items = InventoryUtils.safeItemStackArrayFromBase64(data);
+                    if (items.length > 27) {
+                        ItemStack[] validEnderchest = new ItemStack[27];
+                        System.arraycopy(items, 0, validEnderchest, 0, 27);
+                        items = validEnderchest;
+                    } else if (items.length < 27) {
+                        ItemStack[] extendedEnderchest = new ItemStack[27];
+                        System.arraycopy(items, 0, extendedEnderchest, 0, items.length);
+                        items = extendedEnderchest;
+                    }
+                    loaded.enderchest = items;
+                } catch (Exception e) {
+                    plugin.getLogger().severe(
+                            "Error deserializing enderchest for " + player.getName() + ": " + e.getMessage());
+                    plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
+                }
+            }
+        }
+
+        ItemStack[] rawInventory = null;
+        if (plugin.isSyncInventory()) {
+            String data = rs.getString("inventory");
+            if (data != null) {
+                try {
+                    rawInventory = InventoryUtils.safeItemStackArrayFromBase64(data);
+                    ItemStack[] items = rawInventory;
+                    if (items.length > 36) {
+                        ItemStack[] mainInventory = new ItemStack[36];
+                        System.arraycopy(items, 0, mainInventory, 0, Math.min(36, items.length));
+                        items = mainInventory;
+                    } else if (items.length < 36) {
+                        ItemStack[] extendedInventory = new ItemStack[36];
+                        System.arraycopy(items, 0, extendedInventory, 0, items.length);
+                        items = extendedInventory;
+                    }
+                    loaded.inventory = items;
+                } catch (Exception e) {
+                    plugin.getLogger().severe(
+                            "Error deserializing inventory for " + player.getName() + ": " + e.getMessage());
+                    plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
+                }
+            }
+        }
+
+        if (plugin.isSyncHealth()) {
+            loaded.health = rs.getDouble("health");
+        }
+        if (plugin.isSyncHunger()) {
+            loaded.hunger = rs.getInt("hunger");
+            loaded.saturation = rs.getFloat("saturation");
+        }
+        if (plugin.isSyncArmor()) {
+            String armorData = rs.getString("armor");
+            if (armorData != null) {
+                try {
+                    loaded.armor = normalizeArmorArray(InventoryUtils.safeItemStackArrayFromBase64(armorData));
+                } catch (Exception e) {
+                    plugin.getLogger()
+                            .severe("Error deserializing armor for " + player.getName() + ": " + e.getMessage());
+                    plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
+                }
+            }
+        }
+        if (plugin.isSyncOffhand()
+                && com.example.playerdatasync.utils.VersionCompatibility.isOffhandSupported()) {
+            String offhandData = rs.getString("offhand");
+            if (offhandData != null) {
+                try {
+                    ItemStack offhand = InventoryUtils.safeItemStackFromBase64(offhandData);
+                    if ((offhand == null || offhand.getType() == org.bukkit.Material.AIR) && rawInventory != null) {
+                        if (rawInventory.length > 40 && rawInventory[40] != null
+                                && rawInventory[40].getType() != org.bukkit.Material.AIR) {
+                            offhand = rawInventory[40];
+                            plugin.logDebug("Recovered offhand from inventory column for " + player.getName());
+                        }
+                    }
+                    loaded.offhand = offhand;
+                    loaded.hasOffhand = true;
+                } catch (Exception e) {
+                    plugin.getLogger().severe(
+                            "Error deserializing offhand for " + player.getName() + ": " + e.getMessage());
+                    plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
+                }
+            }
+        }
+        if (plugin.isSyncEffects()) {
+            loaded.effectsData = rs.getString("effects");
+        }
+        if (plugin.isSyncStatistics()) {
+            loaded.statsData = rs.getString("statistics");
+        }
+        if (plugin.isSyncAttributes()) {
+            loaded.attributesData = rs.getString("attributes");
+        }
+        if (plugin.isSyncAchievements()) {
+            loaded.advData = rs.getString("advancements");
+            if (plugin.getNmsHandler() != null) {
+                plugin.getNmsHandler().seedAdvancementsFromDatabase(player.getUniqueId(), loaded.advData);
+                loaded.importAdvancements = loaded.advData == null && plugin.getConfig()
+                        .getBoolean("performance.automatic_player_advancement_import", true);
+            }
+        }
+        if (plugin.isSyncEconomy()) {
+            loaded.economy = rs.getDouble("economy");
+            plugin.logDebug("Loading economy balance for " + player.getName() + ": " + loaded.economy);
+        } else {
+            plugin.logDebug("Economy sync disabled, skipping balance load for " + player.getName());
+        }
+        return loaded;
+    }
+
+    /**
+     * Apply all restored state in a single pass on the player's region.
+     * Teleport first (async on Folia) so later mutations run on the destination
+     * region and cannot double-apply inventory on the old region.
+     */
+    private void dispatchLoadedPlayerData(Player player, LoadedPlayerData loaded, int loadEpoch) {
+        if (isStaleLoad(player, loadEpoch)) {
+            plugin.logDebug("Discarding loaded data for " + player.getName() + " — load session is stale");
+            return;
+        }
+
+        Runnable apply = () -> {
+            if (isStaleLoad(player, loadEpoch)) {
+                plugin.logDebug("Skipping apply for " + player.getName() + " — load session is stale");
+                return;
+            }
+            applyLoadedPlayerData(player, loaded);
+            schedulePostLoadTasks(player, loaded, loadEpoch);
+        };
+
+        if (loaded.location != null) {
+            SchedulerUtils.teleportPlayer(plugin, player, loaded.location, success -> {
+                if (isStaleLoad(player, loadEpoch)) {
+                    return;
+                }
+                if (!success) {
+                    plugin.getLogger().warning("Teleport during load did not complete for " + player.getName()
+                            + "; applying remaining data at the current location");
+                }
+                apply.run();
+            });
+        } else {
+            SchedulerUtils.runTask(plugin, player, apply);
+        }
+    }
+
+    private boolean isStaleLoad(Player player, int loadEpoch) {
+        return player == null || !player.isOnline() || !plugin.isCurrentLoadEpoch(player.getUniqueId(), loadEpoch);
+    }
+
+    /** Must run on the player's region thread. */
+    private void applyLoadedPlayerData(Player player, LoadedPlayerData loaded) {
+        if (loaded.xp != null) {
+            applyExperience(player, loaded.xp);
+        }
+        if (loaded.gamemode != null) {
+            player.setGameMode(loaded.gamemode);
+        }
+        if (loaded.enderchest != null) {
+            try {
+                player.getEnderChest().setContents(loaded.enderchest);
+            } catch (Exception e) {
+                plugin.getLogger().severe("Error setting enderchest for " + player.getName() + ": " + e.getMessage());
+                plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
+            }
+        }
+        if (loaded.inventory != null) {
+            try {
+                player.getInventory().setContents(loaded.inventory);
+                player.updateInventory();
+            } catch (Exception e) {
+                plugin.getLogger().severe("Error setting inventory for " + player.getName() + ": " + e.getMessage());
+                plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
+            }
+        }
+        if (loaded.health != null) {
+            double maxHealth = 20.0;
+            try {
+                maxHealth = plugin.getNmsHandler().getGenericMaxHealth(player);
+            } catch (Exception e) {
+                maxHealth = 20.0;
+            }
+            player.setHealth(Math.min(loaded.health, maxHealth));
+        }
+        if (loaded.hunger != null) {
+            player.setFoodLevel(loaded.hunger);
+            player.setSaturation(loaded.saturation != null ? loaded.saturation : 5f);
+        }
+        if (loaded.armor != null) {
+            try {
+                player.getInventory().setArmorContents(loaded.armor);
+                player.updateInventory();
+            } catch (Exception e) {
+                plugin.getLogger().severe("Error setting armor for " + player.getName() + ": " + e.getMessage());
+                plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
+            }
+        }
+        if (loaded.hasOffhand) {
+            try {
+                plugin.getNmsHandler().setItemInOffHand(player, loaded.offhand);
+                player.updateInventory();
+            } catch (NoSuchMethodError e) {
+                plugin.getLogger().warning("Offhand not supported on this version");
+            } catch (Exception e) {
+                plugin.getLogger().severe("Error setting offhand for " + player.getName() + ": " + e.getMessage());
+                plugin.getLogger().log(java.util.logging.Level.SEVERE, "Stack trace:", e);
+            }
+        }
+        if (loaded.effectsData != null) {
+            if (player.getHealth() > 0 && !player.isDead()) {
+                loadEffects(player, loaded.effectsData);
+            } else {
+                plugin.logDebug("Skipping effect restoration for " + player.getName()
+                        + " - player appears to be dead or respawning");
+            }
+        }
+        if (loaded.statsData != null) {
+            loadStatistics(player, loaded.statsData);
+        }
+        if (loaded.attributesData != null && plugin.getNmsHandler() != null) {
+            plugin.getNmsHandler().loadAttributes(player, loaded.attributesData);
+        }
+        if (loaded.importAdvancements && plugin.getNmsHandler() != null) {
+            plugin.getNmsHandler().queueAdvancementImport(player, false);
+        }
+        if (loaded.advData != null && !loaded.advData.isEmpty() && plugin.getNmsHandler() != null) {
+            String[] achievementKeys = loaded.advData.split(",");
+            if (achievementKeys.length > 200) {
+                plugin.getLogger().warning("Large amount of achievements detected for " + player.getName() + " ("
+                        + achievementKeys.length + "). Loading on the player's region thread.");
+            }
+            try {
+                plugin.getNmsHandler().loadAdvancements(player, loaded.advData);
+            } catch (Exception e) {
+                plugin.getLogger()
+                        .severe("Error loading achievements for " + player.getName() + ": " + e.getMessage());
+            }
+        }
+    }
+
+    private void schedulePostLoadTasks(Player player, LoadedPlayerData loaded, int loadEpoch) {
+        SchedulerUtils.runTaskLater(plugin, player, () -> {
+            if (isStaleLoad(player, loadEpoch)) {
+                return;
+            }
+            if (loaded.enderchest != null) {
+                ItemStack[] currentItems = player.getEnderChest().getContents();
+                player.getEnderChest().setContents(currentItems);
+                plugin.logDebug("Successfully loaded enderchest for " + player.getName() + " ("
+                        + InventoryUtils.countItems(loaded.enderchest) + " items)");
+            }
+            if (loaded.inventory != null) {
+                ItemStack[] currentItems = player.getInventory().getContents();
+                player.getInventory().setContents(currentItems);
+                player.updateInventory();
+                plugin.logDebug("Successfully loaded inventory for " + player.getName() + " ("
+                        + InventoryUtils.countItems(loaded.inventory) + " items)");
+                if (plugin.isDebugEnabled()) {
+                    int customEnchantCount = 0;
+                    for (ItemStack item : currentItems) {
+                        if (item != null && item.hasItemMeta() && item.getItemMeta().hasEnchants()) {
+                            customEnchantCount++;
+                        }
+                    }
+                    if (customEnchantCount > 0) {
+                        plugin.logDebug("Detected " + customEnchantCount
+                                + " items with enchantments/metadata in inventory for " + player.getName());
+                    }
+                }
+            }
+            if (loaded.armor != null) {
+                ItemStack[] currentArmor = player.getInventory().getArmorContents();
+                player.getInventory().setArmorContents(currentArmor);
+                player.updateInventory();
+                plugin.logDebug("Successfully loaded armor for " + player.getName());
+            }
+            if (loaded.hasOffhand && plugin.getNmsHandler() != null) {
+                ItemStack currentOffhand = plugin.getNmsHandler().getItemInOffHand(player);
+                plugin.getNmsHandler().setItemInOffHand(player, currentOffhand);
+                player.updateInventory();
+                plugin.logDebug("Successfully loaded offhand for " + player.getName());
+            }
+        }, 2L);
+
+        if (loaded.economy != null) {
+            final double balance = loaded.economy;
+            SchedulerUtils.runTaskLater(plugin, player, () -> {
+                if (isStaleLoad(player, loadEpoch)) {
+                    return;
+                }
+                if (plugin.getEconomyProvider() != null) {
+                    setPlayerBalance(player, balance);
+                } else {
+                    plugin.getLogger().warning("Economy provider not available when loading balance for "
+                            + player.getName() + ". Retrying in 1 second...");
+                    SchedulerUtils.runTaskLater(plugin, player, () -> {
+                        if (isStaleLoad(player, loadEpoch)) {
+                            return;
+                        }
+                        if (plugin.getEconomyProvider() != null) {
+                            setPlayerBalance(player, balance);
+                        } else {
+                            plugin.getLogger().severe("Failed to restore economy balance for " + player.getName()
+                                    + " - economy provider unavailable");
+                        }
+                    }, 20L);
+                }
+            }, 5L);
         }
     }
 
@@ -1539,6 +1542,27 @@ public class SQLDatabaseManager implements DatabaseManager {
             }
             return contents;
         }
+    }
+
+
+    private static class LoadedPlayerData {
+        private Location location;
+        private Integer xp;
+        private GameMode gamemode;
+        private ItemStack[] enderchest;
+        private ItemStack[] inventory;
+        private ItemStack[] armor;
+        private ItemStack offhand;
+        private boolean hasOffhand;
+        private Double health;
+        private Integer hunger;
+        private Float saturation;
+        private String effectsData;
+        private String statsData;
+        private String attributesData;
+        private String advData;
+        private boolean importAdvancements;
+        private Double economy;
     }
 
     private static class PlayerSnapshot {

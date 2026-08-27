@@ -2,287 +2,443 @@ package com.example.playerdatasync.utils;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.scheduler.BukkitTask;
 
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 
 /**
- * Utility class for Folia compatibility
- * Automatically detects Folia and uses appropriate schedulers
- * 
- * Based on official Folia API from PaperMC:
- * - GlobalRegionScheduler: For global tasks
- * - RegionScheduler: For region-specific tasks (player/location-based)
- * - AsyncScheduler: For async tasks
- * 
- * @see <a href="https://papermc.io/downloads/folia">Folia Downloads</a>
- * @see <a href="https://docs.papermc.io/paper/dev/folia-support">Folia Support Documentation</a>
+ * Paper/Folia-safe task helpers. Player-bound work uses the entity scheduler so
+ * it follows the player across regions. Global/async work never falls back to
+ * {@code Bukkit.getScheduler()} on Folia (that API throws).
+ *
+ * <p>On Spigot the Paper scheduler classes are absent; those code paths stay in
+ * {@link PaperSchedulers} which is only loaded when the classes exist.
  */
-public class SchedulerUtils {
+public final class SchedulerUtils {
     private static final boolean IS_FOLIA;
-    
+    private static final boolean HAS_REGION_SCHEDULERS;
+    private static final long PLAYER_CALL_TIMEOUT_SECONDS = 8L;
+
     static {
         boolean folia = false;
         try {
             Class.forName("io.papermc.paper.threadedregions.RegionizedServer");
             folia = true;
-        } catch (ClassNotFoundException e) {
+        } catch (ClassNotFoundException ignored) {
             // Not Folia
         }
         IS_FOLIA = folia;
+
+        boolean regionSchedulers = false;
+        try {
+            Class.forName("io.papermc.paper.threadedregions.scheduler.GlobalRegionScheduler");
+            regionSchedulers = true;
+        } catch (ClassNotFoundException ignored) {
+            // Spigot / older Paper
+        }
+        HAS_REGION_SCHEDULERS = regionSchedulers;
     }
-    
-    /**
-     * Check if the server is running Folia
-     */
+
+    private SchedulerUtils() {
+    }
+
     public static boolean isFolia() {
         return IS_FOLIA;
     }
-    
-    /**
-     * Run a task synchronously on the main thread (or region for Folia)
-     * Uses GlobalRegionScheduler on Folia for global tasks
-     */
-    public static BukkitTask runTask(Plugin plugin, Runnable task) {
-        if (IS_FOLIA) {
-            try {
-                // Use GlobalRegionScheduler for global tasks (Folia API)
-                Object server = Bukkit.getServer();
-                Object globalScheduler = server.getClass()
-                    .getMethod("getGlobalRegionScheduler")
-                    .invoke(server);
-                
-                // GlobalRegionScheduler.run(Plugin, Consumer)
-                return (BukkitTask) globalScheduler.getClass()
-                    .getMethod("run", Plugin.class, Consumer.class)
-                    .invoke(globalScheduler, plugin, (Consumer<Object>) (t) -> task.run());
-            } catch (Exception e) {
-                // Fallback to regular scheduler if reflection fails
-                plugin.getLogger().warning("Failed to use Folia GlobalRegionScheduler, falling back to Bukkit scheduler: " + e.getMessage());
-                return Bukkit.getScheduler().runTask(plugin, task);
-            }
-        }
-        return Bukkit.getScheduler().runTask(plugin, task);
+
+    public static boolean hasRegionSchedulers() {
+        return HAS_REGION_SCHEDULERS;
     }
-    
+
     /**
-     * Run a task synchronously for a specific player (uses region scheduler on Folia)
-     * Uses RegionScheduler on Folia for player-specific tasks
+     * True when this thread may legally read/write the given player right now.
+     * On Folia that means the player's region thread; on Paper/Spigot the main thread.
      */
-    public static BukkitTask runTask(Plugin plugin, Player player, Runnable task) {
-        if (IS_FOLIA) {
-            try {
-                Location loc = player.getLocation();
-                Object server = Bukkit.getServer();
-                Object regionScheduler = server.getClass()
-                    .getMethod("getRegionScheduler")
-                    .invoke(server);
-                
-                // RegionScheduler.run(Plugin, Location, Consumer)
-                return (BukkitTask) regionScheduler.getClass()
-                    .getMethod("run", Plugin.class, Location.class, Consumer.class)
-                    .invoke(regionScheduler, plugin, loc, (Consumer<Object>) (t) -> task.run());
-            } catch (Exception e) {
-                // Fallback to regular scheduler if reflection fails
-                plugin.getLogger().warning("Failed to use Folia RegionScheduler, falling back to Bukkit scheduler: " + e.getMessage());
-                return Bukkit.getScheduler().runTask(plugin, task);
-            }
+    public static boolean canAccessPlayerNow(Player player) {
+        if (player == null) {
+            return false;
         }
-        return Bukkit.getScheduler().runTask(plugin, task);
-    }
-    
-    /**
-     * Run a task synchronously for a specific location (uses region scheduler on Folia)
-     */
-    public static BukkitTask runTask(Plugin plugin, Location location, Runnable task) {
-        if (IS_FOLIA) {
-            try {
-                Object regionScheduler = Bukkit.getServer().getClass()
-                    .getMethod("getRegionScheduler")
-                    .invoke(Bukkit.getServer());
-                
-                return (BukkitTask) regionScheduler.getClass()
-                    .getMethod("run", Plugin.class, Location.class, Consumer.class)
-                    .invoke(regionScheduler, plugin, location, (Consumer<Object>) (t) -> task.run());
-            } catch (Exception e) {
-                // Fallback to regular scheduler if reflection fails
-                return Bukkit.getScheduler().runTask(plugin, task);
-            }
-        }
-        return Bukkit.getScheduler().runTask(plugin, task);
-    }
-    
-    /**
-     * Run a task asynchronously
-     * Uses AsyncScheduler on Folia for async tasks
-     */
-    public static BukkitTask runTaskAsync(Plugin plugin, Runnable task) {
-        if (IS_FOLIA) {
-            try {
-                Object server = Bukkit.getServer();
-                Object asyncScheduler = server.getClass()
-                    .getMethod("getAsyncScheduler")
-                    .invoke(server);
-                
-                // AsyncScheduler.runNow(Plugin, Consumer)
-                return (BukkitTask) asyncScheduler.getClass()
-                    .getMethod("runNow", Plugin.class, Consumer.class)
-                    .invoke(asyncScheduler, plugin, (Consumer<Object>) (t) -> task.run());
-            } catch (Exception e) {
-                // Fallback to regular scheduler if reflection fails
-                plugin.getLogger().warning("Failed to use Folia AsyncScheduler, falling back to Bukkit scheduler: " + e.getMessage());
-                return Bukkit.getScheduler().runTaskAsynchronously(plugin, task);
-            }
-        }
-        return Bukkit.getScheduler().runTaskAsynchronously(plugin, task);
-    }
-    
-    /**
-     * Run a task later synchronously
-     */
-    public static BukkitTask runTaskLater(Plugin plugin, Runnable task, long delay) {
-        if (IS_FOLIA) {
-            try {
-                Object globalScheduler = Bukkit.getServer().getClass()
-                    .getMethod("getGlobalRegionScheduler")
-                    .invoke(Bukkit.getServer());
-                
-                return (BukkitTask) globalScheduler.getClass()
-                    .getMethod("runDelayed", Plugin.class, Consumer.class, long.class)
-                    .invoke(globalScheduler, plugin, (Consumer<Object>) (t) -> task.run(), delay);
-            } catch (Exception e) {
-                // Fallback to regular scheduler if reflection fails
-                return Bukkit.getScheduler().runTaskLater(plugin, task, delay);
-            }
-        }
-        return Bukkit.getScheduler().runTaskLater(plugin, task, delay);
-    }
-    
-    /**
-     * Run a task later synchronously for a specific player
-     */
-    public static BukkitTask runTaskLater(Plugin plugin, Player player, Runnable task, long delay) {
-        if (IS_FOLIA) {
-            try {
-                Location loc = player.getLocation();
-                Object regionScheduler = Bukkit.getServer().getClass()
-                    .getMethod("getRegionScheduler")
-                    .invoke(Bukkit.getServer());
-                
-                return (BukkitTask) regionScheduler.getClass()
-                    .getMethod("runDelayed", Plugin.class, Location.class, Consumer.class, long.class)
-                    .invoke(regionScheduler, plugin, loc, (Consumer<Object>) (t) -> task.run(), delay);
-            } catch (Exception e) {
-                // Fallback to regular scheduler if reflection fails
-                return Bukkit.getScheduler().runTaskLater(plugin, task, delay);
-            }
-        }
-        return Bukkit.getScheduler().runTaskLater(plugin, task, delay);
-    }
-    
-    /**
-     * Run a task later asynchronously
-     */
-    public static BukkitTask runTaskLaterAsync(Plugin plugin, Runnable task, long delay) {
-        if (IS_FOLIA) {
-            try {
-                Object asyncScheduler = Bukkit.getServer().getClass()
-                    .getMethod("getAsyncScheduler")
-                    .invoke(Bukkit.getServer());
-                
-                // Folia uses milliseconds for async scheduler
-                long delayMs = delay * 50; // Convert ticks to milliseconds
-                return (BukkitTask) asyncScheduler.getClass()
-                    .getMethod("runDelayed", Plugin.class, Consumer.class, long.class, TimeUnit.class)
-                    .invoke(asyncScheduler, plugin, (Consumer<Object>) (t) -> task.run(), delayMs, TimeUnit.MILLISECONDS);
-            } catch (Exception e) {
-                // Fallback to regular scheduler if reflection fails
-                return Bukkit.getScheduler().runTaskLaterAsynchronously(plugin, task, delay);
-            }
-        }
-        return Bukkit.getScheduler().runTaskLaterAsynchronously(plugin, task, delay);
-    }
-    
-    /**
-     * Run a repeating task synchronously
-     */
-    public static BukkitTask runTaskTimer(Plugin plugin, Runnable task, long delay, long period) {
-        if (IS_FOLIA) {
-            try {
-                Object globalScheduler = Bukkit.getServer().getClass()
-                    .getMethod("getGlobalRegionScheduler")
-                    .invoke(Bukkit.getServer());
-                
-                return (BukkitTask) globalScheduler.getClass()
-                    .getMethod("runAtFixedRate", Plugin.class, Consumer.class, long.class, long.class)
-                    .invoke(globalScheduler, plugin, (Consumer<Object>) (t) -> task.run(), delay, period);
-            } catch (Exception e) {
-                // Fallback to regular scheduler if reflection fails
-                return Bukkit.getScheduler().runTaskTimer(plugin, task, delay, period);
-            }
-        }
-        return Bukkit.getScheduler().runTaskTimer(plugin, task, delay, period);
-    }
-    
-    /**
-     * Run a repeating task asynchronously
-     */
-    public static BukkitTask runTaskTimerAsync(Plugin plugin, Runnable task, long delay, long period) {
-        if (IS_FOLIA) {
-            try {
-                Object asyncScheduler = Bukkit.getServer().getClass()
-                    .getMethod("getAsyncScheduler")
-                    .invoke(Bukkit.getServer());
-                
-                // Folia uses milliseconds for async scheduler
-                long delayMs = delay * 50; // Convert ticks to milliseconds
-                long periodMs = period * 50; // Convert ticks to milliseconds
-                return (BukkitTask) asyncScheduler.getClass()
-                    .getMethod("runAtFixedRate", Plugin.class, Consumer.class, long.class, long.class, TimeUnit.class)
-                    .invoke(asyncScheduler, plugin, (Consumer<Object>) (t) -> task.run(), delayMs, periodMs, TimeUnit.MILLISECONDS);
-            } catch (Exception e) {
-                // Fallback to regular scheduler if reflection fails
-                return Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, task, delay, period);
-            }
-        }
-        return Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, task, delay, period);
-    }
-    
-    /**
-     * Check if current thread is the main thread (or region thread for Folia)
-     */
-    public static boolean isPrimaryThread() {
-        if (IS_FOLIA) {
-            try {
-                // On Folia, check if we're on a region thread
-                return Bukkit.isPrimaryThread();
-            } catch (Exception e) {
-                return Bukkit.isPrimaryThread();
-            }
+        if (HAS_REGION_SCHEDULERS) {
+            return PaperSchedulers.ownedByCurrentRegion(player);
         }
         return Bukkit.isPrimaryThread();
     }
-    
+
     /**
-     * Call a method synchronously (for Folia compatibility)
+     * True when blocking this thread to wait for another region would deadlock Folia.
      */
-    public static <T> T callSyncMethod(Plugin plugin, java.util.concurrent.Callable<T> callable) throws Exception {
-        if (IS_FOLIA) {
-            // On Folia, we need to use a different approach
-            // For now, we'll use a CompletableFuture
-            java.util.concurrent.CompletableFuture<T> future = new java.util.concurrent.CompletableFuture<>();
-            runTask(plugin, () -> {
+    public static boolean isTickThread() {
+        if (HAS_REGION_SCHEDULERS) {
+            return PaperSchedulers.isTickThread();
+        }
+        return Bukkit.isPrimaryThread();
+    }
+
+    public static CancellableTask runTask(Plugin plugin, Runnable task) {
+        if (HAS_REGION_SCHEDULERS) {
+            return PaperSchedulers.runGlobal(plugin, task);
+        }
+        return CancellableTask.wrap(Bukkit.getScheduler().runTask(plugin, task));
+    }
+
+    /**
+     * Run on the player's current region (EntityScheduler on Paper/Folia).
+     * Follows the player if they move; skipped if the entity is retired.
+     */
+    public static CancellableTask runTask(Plugin plugin, Player player, Runnable task) {
+        if (player == null) {
+            return CancellableTask.none();
+        }
+        if (HAS_REGION_SCHEDULERS) {
+            return PaperSchedulers.runOn(plugin, player, task, null);
+        }
+        return CancellableTask.wrap(Bukkit.getScheduler().runTask(plugin, task));
+    }
+
+    public static CancellableTask runTask(Plugin plugin, Location location, Runnable task) {
+        if (location == null || location.getWorld() == null) {
+            return CancellableTask.none();
+        }
+        if (HAS_REGION_SCHEDULERS) {
+            return PaperSchedulers.runAt(plugin, location, task);
+        }
+        return CancellableTask.wrap(Bukkit.getScheduler().runTask(plugin, task));
+    }
+
+    public static CancellableTask runTaskAsync(Plugin plugin, Runnable task) {
+        if (HAS_REGION_SCHEDULERS) {
+            return PaperSchedulers.runAsync(plugin, task);
+        }
+        return CancellableTask.wrap(Bukkit.getScheduler().runTaskAsynchronously(plugin, task));
+    }
+
+    public static CancellableTask runTaskLater(Plugin plugin, Runnable task, long delay) {
+        if (HAS_REGION_SCHEDULERS) {
+            return PaperSchedulers.runGlobalLater(plugin, task, delay);
+        }
+        return CancellableTask.wrap(Bukkit.getScheduler().runTaskLater(plugin, task, delay));
+    }
+
+    public static CancellableTask runTaskLater(Plugin plugin, Player player, Runnable task, long delay) {
+        if (player == null) {
+            return CancellableTask.none();
+        }
+        if (HAS_REGION_SCHEDULERS) {
+            return PaperSchedulers.runOnLater(plugin, player, task, null, delay);
+        }
+        return CancellableTask.wrap(Bukkit.getScheduler().runTaskLater(plugin, task, delay));
+    }
+
+    public static CancellableTask runTaskLaterAsync(Plugin plugin, Runnable task, long delay) {
+        if (HAS_REGION_SCHEDULERS) {
+            return PaperSchedulers.runAsyncLater(plugin, task, delay);
+        }
+        return CancellableTask.wrap(Bukkit.getScheduler().runTaskLaterAsynchronously(plugin, task, delay));
+    }
+
+    public static CancellableTask runTaskTimer(Plugin plugin, Runnable task, long delay, long period) {
+        if (HAS_REGION_SCHEDULERS) {
+            return PaperSchedulers.runGlobalTimer(plugin, task, delay, period);
+        }
+        return CancellableTask.wrap(Bukkit.getScheduler().runTaskTimer(plugin, task, delay, period));
+    }
+
+    public static CancellableTask runTaskTimerAsync(Plugin plugin, Runnable task, long delay, long period) {
+        if (HAS_REGION_SCHEDULERS) {
+            return PaperSchedulers.runAsyncTimer(plugin, task, delay, period);
+        }
+        return CancellableTask.wrap(Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, task, delay, period));
+    }
+
+    /**
+     * @deprecated Use {@link #isTickThread()} or {@link #canAccessPlayerNow(Player)}.
+     * On Folia {@code Bukkit.isPrimaryThread()} is true for <em>any</em> region thread,
+     * which is not enough to know whether a specific player is safe to touch.
+     */
+    @Deprecated
+    public static boolean isPrimaryThread() {
+        return isTickThread();
+    }
+
+    /**
+     * Capture/apply player state on the thread that owns that player.
+     *
+     * <ul>
+     *   <li>Already on the player's region (or main thread) → run immediately.</li>
+     *   <li>Plugin disabling → run immediately (scheduled tasks may never run).</li>
+     *   <li>Async caller → hop to the entity scheduler and wait.</li>
+     *   <li>Another region/global tick thread → refuse to block (deadlock / dupe risk).</li>
+     * </ul>
+     */
+    public static <T> T callOnPlayer(Plugin plugin, Player player, Callable<T> callable) throws Exception {
+        if (player == null) {
+            throw new IllegalArgumentException("player is null");
+        }
+        if (!plugin.isEnabled() || canAccessPlayerNow(player)) {
+            return callable.call();
+        }
+
+        if (HAS_REGION_SCHEDULERS) {
+            if (isTickThread()) {
+                throw new IllegalStateException(
+                        "Refusing to block a region/global thread while capturing "
+                                + player.getName() + " on another region (deadlock / duplicate-data risk)");
+            }
+            CompletableFuture<T> future = new CompletableFuture<>();
+            PaperSchedulers.runOn(plugin, player, () -> {
                 try {
                     future.complete(callable.call());
-                } catch (Exception e) {
-                    future.completeExceptionally(e);
+                } catch (Throwable t) {
+                    future.completeExceptionally(t);
+                }
+            }, () -> future.completeExceptionally(
+                    new IllegalStateException("Player retired before snapshot: " + player.getName())));
+            return getFuture(future, player.getName());
+        }
+
+        if (Bukkit.isPrimaryThread()) {
+            return callable.call();
+        }
+        return Bukkit.getScheduler().callSyncMethod(plugin, callable).get(PLAYER_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+    }
+
+    /**
+     * @deprecated Use {@link #callOnPlayer(Plugin, Player, Callable)} so the work
+     * runs on the player's region instead of the global region.
+     */
+    @Deprecated
+    public static <T> T callSyncMethod(Plugin plugin, Callable<T> callable) throws Exception {
+        if (!plugin.isEnabled() || (!HAS_REGION_SCHEDULERS && Bukkit.isPrimaryThread())) {
+            return callable.call();
+        }
+        if (HAS_REGION_SCHEDULERS) {
+            if (isTickThread() && !plugin.isEnabled()) {
+                return callable.call();
+            }
+            if (isTickThread()) {
+                throw new IllegalStateException("Refusing to block a tick thread on GlobalRegionScheduler.call");
+            }
+            CompletableFuture<T> future = new CompletableFuture<>();
+            PaperSchedulers.runGlobal(plugin, () -> {
+                try {
+                    future.complete(callable.call());
+                } catch (Throwable t) {
+                    future.completeExceptionally(t);
                 }
             });
-            return future.get();
+            return getFuture(future, "global");
         }
-        return Bukkit.getScheduler().callSyncMethod(plugin, callable).get();
+        return Bukkit.getScheduler().callSyncMethod(plugin, callable).get(PLAYER_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Teleport without crossing regions unsafely. {@code after} always runs on the
+     * player's entity thread (destination region after a successful Folia teleport).
+     */
+    public static void teleportPlayer(Plugin plugin, Player player, Location location, Consumer<Boolean> after) {
+        if (player == null || location == null) {
+            if (after != null) {
+                after.accept(false);
+            }
+            return;
+        }
+        if (HAS_REGION_SCHEDULERS) {
+            PaperSchedulers.teleportAsync(plugin, player, location, after);
+            return;
+        }
+        runTask(plugin, player, () -> {
+            boolean success = player.teleport(location);
+            if (after != null) {
+                after.accept(success);
+            }
+        });
+    }
+
+    public static void cancel(CancellableTask task) {
+        if (task != null && !task.isCancelled()) {
+            task.cancel();
+        }
+    }
+
+    private static <T> T getFuture(CompletableFuture<T> future, String label) throws Exception {
+        try {
+            return future.get(PLAYER_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            throw new TimeoutException("Timed out waiting for player thread: " + label);
+        }
+    }
+
+    /**
+     * Handle for both BukkitTask and Folia ScheduledTask. Never cast Folia tasks
+     * to BukkitTask (ClassCastException).
+     */
+    public interface CancellableTask {
+        void cancel();
+
+        boolean isCancelled();
+
+        static CancellableTask none() {
+            return NoneTask.INSTANCE;
+        }
+
+        static CancellableTask wrap(BukkitTask task) {
+            if (task == null) {
+                return none();
+            }
+            return new BukkitTaskHandle(task);
+        }
+    }
+
+    private static final class NoneTask implements CancellableTask {
+        private static final NoneTask INSTANCE = new NoneTask();
+
+        @Override
+        public void cancel() {
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return true;
+        }
+    }
+
+    private static final class BukkitTaskHandle implements CancellableTask {
+        private final BukkitTask task;
+
+        private BukkitTaskHandle(BukkitTask task) {
+            this.task = task;
+        }
+
+        @Override
+        public void cancel() {
+            task.cancel();
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return task.isCancelled();
+        }
+    }
+
+    /**
+     * Isolated so Spigot can load {@link SchedulerUtils} without Paper classes.
+     * Only referenced when {@link #HAS_REGION_SCHEDULERS} is true.
+     */
+    private static final class PaperSchedulers {
+        private PaperSchedulers() {
+        }
+
+        static boolean ownedByCurrentRegion(Entity entity) {
+            try {
+                return Bukkit.isOwnedByCurrentRegion(entity);
+            } catch (Throwable t) {
+                return Bukkit.isPrimaryThread();
+            }
+        }
+
+        static boolean isTickThread() {
+            // paper-api 1.21.1 has isOwnedByCurrentRegion but not isGlobalTickThread.
+            // On Folia, isPrimaryThread() is already true for region and global tick threads.
+            return Bukkit.isPrimaryThread();
+        }
+
+        static CancellableTask runGlobal(Plugin plugin, Runnable task) {
+            Bukkit.getGlobalRegionScheduler().execute(plugin, task);
+            return CancellableTask.none();
+        }
+
+        static CancellableTask runGlobalLater(Plugin plugin, Runnable task, long delayTicks) {
+            return wrapScheduled(Bukkit.getGlobalRegionScheduler()
+                    .runDelayed(plugin, scheduled -> task.run(), Math.max(1L, delayTicks)));
+        }
+
+        static CancellableTask runGlobalTimer(Plugin plugin, Runnable task, long delayTicks, long periodTicks) {
+            return wrapScheduled(Bukkit.getGlobalRegionScheduler().runAtFixedRate(
+                    plugin, scheduled -> task.run(), Math.max(1L, delayTicks), Math.max(1L, periodTicks)));
+        }
+
+        static CancellableTask runAt(Plugin plugin, Location location, Runnable task) {
+            Bukkit.getRegionScheduler().execute(plugin, location, task);
+            return CancellableTask.none();
+        }
+
+        static CancellableTask runOn(Plugin plugin, Entity entity, Runnable task, Runnable retired) {
+            if (entity == null || !entity.isValid()) {
+                if (retired != null) {
+                    retired.run();
+                }
+                return CancellableTask.none();
+            }
+            return wrapScheduled(entity.getScheduler().run(plugin, scheduled -> task.run(), retired));
+        }
+
+        static CancellableTask runOnLater(Plugin plugin, Entity entity, Runnable task, Runnable retired, long delayTicks) {
+            if (entity == null || !entity.isValid()) {
+                if (retired != null) {
+                    retired.run();
+                }
+                return CancellableTask.none();
+            }
+            return wrapScheduled(entity.getScheduler()
+                    .runDelayed(plugin, scheduled -> task.run(), retired, Math.max(1L, delayTicks)));
+        }
+
+        static CancellableTask runAsync(Plugin plugin, Runnable task) {
+            return wrapScheduled(Bukkit.getAsyncScheduler().runNow(plugin, scheduled -> task.run()));
+        }
+
+        static CancellableTask runAsyncLater(Plugin plugin, Runnable task, long delayTicks) {
+            long delayMs = Math.max(1L, delayTicks) * 50L;
+            return wrapScheduled(Bukkit.getAsyncScheduler()
+                    .runDelayed(plugin, scheduled -> task.run(), delayMs, TimeUnit.MILLISECONDS));
+        }
+
+        static CancellableTask runAsyncTimer(Plugin plugin, Runnable task, long delayTicks, long periodTicks) {
+            long delayMs = Math.max(1L, delayTicks) * 50L;
+            long periodMs = Math.max(1L, periodTicks) * 50L;
+            return wrapScheduled(Bukkit.getAsyncScheduler()
+                    .runAtFixedRate(plugin, scheduled -> task.run(), delayMs, periodMs, TimeUnit.MILLISECONDS));
+        }
+
+        static void teleportAsync(Plugin plugin, Player player, Location location, Consumer<Boolean> after) {
+            player.teleportAsync(location).whenComplete((ok, err) -> {
+                boolean success = err == null && Boolean.TRUE.equals(ok);
+                runOn(plugin, player, () -> {
+                    if (after != null) {
+                        after.accept(success);
+                    }
+                }, () -> {
+                    if (after != null) {
+                        after.accept(false);
+                    }
+                });
+            });
+        }
+
+        static CancellableTask wrapScheduled(io.papermc.paper.threadedregions.scheduler.ScheduledTask task) {
+            if (task == null) {
+                return CancellableTask.none();
+            }
+            return new CancellableTask() {
+                @Override
+                public void cancel() {
+                    if (!task.isCancelled()) {
+                        task.cancel();
+                    }
+                }
+
+                @Override
+                public boolean isCancelled() {
+                    return task.isCancelled();
+                }
+            };
+        }
     }
 }

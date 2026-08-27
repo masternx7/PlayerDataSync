@@ -3,6 +3,7 @@ main: com.example.playerdatasync.core.PlayerDataSync
 version: ${project.version}
 api-version: "1.21"
 load: STARTUP
+folia-supported: true
 authors: [DerGamer09]
 description: Advanced player data synchronization plugin for Minecraft servers
 website: https://github.com/DerGamer009/PlayerDataSync

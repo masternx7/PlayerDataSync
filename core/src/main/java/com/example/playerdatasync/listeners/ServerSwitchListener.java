@@ -1,6 +1,5 @@
 package com.example.playerdatasync.listeners;
 
-import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -56,6 +55,14 @@ public class ServerSwitchListener implements Listener {
         }
 
         Player player = event.getPlayer();
+        if (plugin.isPlayerLoading(player.getUniqueId())) {
+            event.setCancelled(true);
+            plugin.logDebug("Server switch ignored for " + player.getName() + " — still loading data");
+            player.sendMessage(messageManager.get("prefix") + " "
+                + messageManager.get("sync_failed").replace("{error}", "Your data is still loading. Please wait."));
+            return;
+        }
+
         if (parts.length < 2) {
             player.sendMessage(messageManager.get("prefix") + " "
                 + messageManager.get("invalid_syntax").replace("{usage}", "/server <server>"));
@@ -95,13 +102,12 @@ public class ServerSwitchListener implements Listener {
                     // (fired when BungeeCord drops the connection) does NOT save the now-
                     // cleared inventory and overwrite the good DB record we just wrote.
                     plugin.setPlayerSwitchingServer(player.getUniqueId(), true);
+                    plugin.connectPlayerToServer(player, targetServer);
                 } else if (plugin.getConfigManager() != null && plugin.getConfigManager().shouldShowSyncMessages()
                     && player.hasPermission("playerdatasync.message.show.errors")) {
                     player.sendMessage(messageManager.get("prefix") + " "
                         + messageManager.get("sync_failed").replace("{error}", "Unable to save data before server switch."));
                 }
-
-                plugin.connectPlayerToServer(player, targetServer);
             });
         });
     }
