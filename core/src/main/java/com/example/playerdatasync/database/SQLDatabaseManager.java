@@ -334,14 +334,25 @@ public class SQLDatabaseManager implements DatabaseManager {
             } finally {
                 plugin.returnConnection(connection);
             }
+        } catch (SchedulerUtils.PlayerRetiredException e) {
+            plugin.logDebug("Skipping save for " + player.getName() + " — " + e.getMessage());
+            return false;
         } catch (InterruptedException e) {
             plugin.getLogger().severe("Failed to capture data for player " + player.getName() + ": " + e.getMessage());
             Thread.currentThread().interrupt();
             return false;
         } catch (ExecutionException e) {
+            if (e.getCause() instanceof SchedulerUtils.PlayerRetiredException) {
+                plugin.logDebug("Skipping save for " + player.getName() + " — " + e.getCause().getMessage());
+                return false;
+            }
             plugin.getLogger().severe("Failed to capture data for player " + player.getName() + ": " + e.getMessage());
             return false;
         } catch (Exception e) {
+            if (e.getCause() instanceof SchedulerUtils.PlayerRetiredException) {
+                plugin.logDebug("Skipping save for " + player.getName() + " — " + e.getCause().getMessage());
+                return false;
+            }
             plugin.getLogger().severe("Unexpected error saving player " + player.getName() + ": " + e.getMessage());
             return false;
         }

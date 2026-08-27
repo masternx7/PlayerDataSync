@@ -268,7 +268,7 @@ public class PlayerDataSync extends JavaPlugin {
                         try {
                             if (databaseManager.savePlayer(player)) {
                                 savedCount++;
-                            } else {
+                            } else if (player.isOnline() && !isPlayerLoading(player.getUniqueId())) {
                                 getLogger().warning("Failed to autosave data for " + player.getName()
                                         + ": See previous log entries for details.");
                             }
@@ -742,7 +742,7 @@ public class PlayerDataSync extends JavaPlugin {
                             try {
                                 if (databaseManager.savePlayer(player)) {
                                     savedCount++;
-                                } else {
+                                } else if (player.isOnline() && !isPlayerLoading(player.getUniqueId())) {
                                     getLogger().warning("Failed to autosave data for " + player.getName()
                                             + ": See previous log entries for details.");
                                 }

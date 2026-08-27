@@ -198,8 +198,7 @@ public final class SchedulerUtils {
                 } catch (Throwable t) {
                     future.completeExceptionally(t);
                 }
-            }, () -> future.completeExceptionally(
-                    new IllegalStateException("Player retired before snapshot: " + player.getName())));
+            }, () -> future.completeExceptionally(new PlayerRetiredException(player.getName())));
             return getFuture(future, player.getName());
         }
 
@@ -270,8 +269,27 @@ public final class SchedulerUtils {
     private static <T> T getFuture(CompletableFuture<T> future, String label) throws Exception {
         try {
             return future.get(PLAYER_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception) {
+                throw (Exception) cause;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
+            throw e;
         } catch (TimeoutException e) {
             throw new TimeoutException("Timed out waiting for player thread: " + label);
+        }
+    }
+
+    /**
+     * Player was not on a region when the snapshot was requested (quit, or Folia
+     * region handoff). Not a data-corruption error — callers should skip the save.
+     */
+    public static final class PlayerRetiredException extends Exception {
+        public PlayerRetiredException(String playerName) {
+            super("Player was not in a tickable region: " + playerName);
         }
     }
 
@@ -370,24 +388,64 @@ public final class SchedulerUtils {
         }
 
         static CancellableTask runOn(Plugin plugin, Entity entity, Runnable task, Runnable retired) {
-            if (entity == null || !entity.isValid()) {
-                if (retired != null) {
-                    retired.run();
-                }
-                return CancellableTask.none();
-            }
-            return wrapScheduled(entity.getScheduler().run(plugin, scheduled -> task.run(), retired));
+            return scheduleOnEntity(plugin, entity, task, retired, 0L);
         }
 
         static CancellableTask runOnLater(Plugin plugin, Entity entity, Runnable task, Runnable retired, long delayTicks) {
-            if (entity == null || !entity.isValid()) {
+            return scheduleOnEntity(plugin, entity, task, retired, delayTicks);
+        }
+
+        /**
+         * Do not gate on {@code Entity#isValid()} from an async thread — on Folia that
+         * often returns false for online players and falsely trips the retired callback.
+         * If the entity scheduler really retires an still-online player (region split),
+         * fall back to the region scheduler at their current location so autosave/load
+         * can finish instead of failing.
+         */
+        private static CancellableTask scheduleOnEntity(Plugin plugin, Entity entity, Runnable task,
+                Runnable retired, long delayTicks) {
+            if (entity == null) {
                 if (retired != null) {
                     retired.run();
                 }
                 return CancellableTask.none();
             }
-            return wrapScheduled(entity.getScheduler()
-                    .runDelayed(plugin, scheduled -> task.run(), retired, Math.max(1L, delayTicks)));
+            if (entity instanceof Player player && !player.isOnline()) {
+                if (retired != null) {
+                    retired.run();
+                }
+                return CancellableTask.none();
+            }
+
+            Runnable retiredOrFallback = () -> {
+                if (entity instanceof Player player && player.isOnline()) {
+                    Location loc = player.getLocation();
+                    if (loc != null && loc.getWorld() != null) {
+                        if (delayTicks <= 0L) {
+                            Bukkit.getRegionScheduler().execute(plugin, loc, task);
+                        } else {
+                            Bukkit.getRegionScheduler().runDelayed(plugin, loc, scheduled -> task.run(),
+                                    Math.max(1L, delayTicks));
+                        }
+                        return;
+                    }
+                }
+                if (retired != null) {
+                    retired.run();
+                }
+            };
+
+            io.papermc.paper.threadedregions.scheduler.ScheduledTask scheduled;
+            if (delayTicks <= 0L) {
+                scheduled = entity.getScheduler().run(plugin, t -> task.run(), retiredOrFallback);
+            } else {
+                scheduled = entity.getScheduler().runDelayed(plugin, t -> task.run(), retiredOrFallback,
+                        Math.max(1L, delayTicks));
+            }
+            if (scheduled == null) {
+                return CancellableTask.none();
+            }
+            return wrapScheduled(scheduled);
         }
 
         static CancellableTask runAsync(Plugin plugin, Runnable task) {
